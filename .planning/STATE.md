@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 1
-current_phase_name: role-guard host-agnostic
+current_phase: 5
+current_phase_name: release
 status: planning
-stopped_at: Roadmap and state written; Phase 1 has no plans yet
-last_updated: "2026-12-14T16:53:45.591Z"
-last_activity: 2026-12-14
-last_activity_desc: "Completed quick task 261214-x3l: Optimize CI/CD workflows: remove macOS from PR matrix, add concurrency cancel-in-progress, deduplicate ruff lint"
-state_head: 7afe22a96c2bc4a3e74da891de8c604cb7643c76
+stopped_at: M1–M4 landed on dev (c919b67); M5 release pending
+last_updated: "2026-12-24T04:59:41Z"
+last_activity: 2026-12-24
+last_activity_desc: "GH #25: aligned README, docs/STATUS.md, ROADMAP and STATE with dev c919b67 plus the approved GH #19–#24/#26 batch"
+state_head: c919b675a713a7a0521c1e681c00c3d1b701749f
 progress:
   total_phases: 5
-  completed_phases: 0
+  completed_phases: 4
   total_plans: 25
   completed_plans: 0
-  percent: 0
+  percent: 80
 ---
 
 # Project State
@@ -23,21 +23,21 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-12)
 
 **Core value:** No agent-authored claim counts as evidence. A milestone is done when a command, re-run by someone who does not trust the agent, produces the recorded result.
-**Current focus:** Phase 1 — role-guard host-agnostic
+**Current focus:** Phase 5 — release (M1–M4 landed; M5 pending)
 
 ## Current Position
 
-Phase: 1 of 5 (role-guard host-agnostic)
-Plan: 0 of 4 in current phase
-Status: Ready to plan
-Last activity: 2026-12-14 - Completed quick task 261214-x3l: Optimize CI/CD workflows: remove macOS from PR matrix, add concurrency cancel-in-progress, deduplicate ruff lint
+Phase: 5 of 5 (release)
+Plan: M5 release, not started
+Status: Pending — release tags and catalog entries
+Last activity: 2026-12-24 - GH #25 docs aligned with dev `c919b67` plus the approved GH #19–#24/#26 batch
 
-Progress: [░░░░░░░░░░] 0%
+Progress: [████████░░] 80%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 0
+- Total plans completed: 0 (M1–M4 were delivered through Kanban cards, not GSD plan files; the plan checkboxes in `.planning/ROADMAP.md` are not maintained by that workflow)
 - Average duration: 0 min
 - Total execution time: 0.0 hours
 
@@ -62,15 +62,17 @@ Recent decisions affecting current work:
 
 - Initialization: Phases map 1:1 to milestones M1–M5 of `docs/ROADMAP.md`; `.planning/` is the execution layer, `docs/ROADMAP.md` stays the plan of record
 - Initialization: v1 scope is REQUIREMENTS.md v1 (41 requirements), with research-002 proposals P1–P5 folded into Phases 2, 3 and 4
+- GH #25: verified state lives in `docs/STATUS.md`; M1–M4 landed through Kanban cards on `dev` (`c919b67` plus the approved GH #19–#24/#26 batch), so this file tracks phase progress, not GSD plan checkboxes
 
 ### Pending Todos
 
-None yet.
+- M5 release: tag each module, add a catalog entry per module pinned to a 40-hex `sha`, and confirm branch protection/PR requirement on the default branch
 
 ### Blockers/Concerns
 
-- `role-guard/policy.py` still compares profile names to literals and defaults an unrecognised profile to `rw`; eight `worktree-gate` commands still exit `NOT_IMPLEMENTED` — both are Phase 1 / Phase 2 scope, not new defects
-- CI has never run: the repository has no remote yet, so the `ubuntu`/`macos` test matrix is unverified until Phase 5 creates one
+- M5 is not started: no per-module tags or catalog entries yet
+- Windows CI jobs (`test-windows`, `validate-windows`) are configured (GH #23) but no hosted Windows run has been observed green; native Windows support is not claimed
+- `make check`'s pytest step fails `test_verify_cli_negative_paths` only in shells that export the deprecated `HERMES_REVIEW_EVIDENCE_KEY_FILE` alias (pre-existing at `c919b67`; clean env passes)
 
 ### Quick Tasks Completed
 
@@ -90,6 +92,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-12 00:00
-Stopped at: Roadmap and state written; Phase 1 has no plans yet
-Resume file: None
+Last session: 2026-12-24 05:00
+Stopped at: M1–M4 landed on `dev` (`c919b67`); docs refreshed for GH #25; M5 release pending
+Resume file: .planning/ROADMAP.md (Phase 5: Release)

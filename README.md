@@ -7,9 +7,9 @@ review evidence a human can audit — installed as separate, composable plugins.
 | Module | What it does |
 | --- | --- |
 | `role-guard` | `pre_tool_call` policy: contract/evidence/control protections that no profile can bypass, plus declarative per-profile write, shell, and worktree rules. |
-| `worktree-gate` | Board manifest, task worktrees, flock-serialized preset verification, HMAC-SHA256 review receipts, human-only TTY merge attestation. |
+| `worktree-gate` | Board manifest, task worktrees, flock-serialized preset verification, HMAC-SHA256 review receipts, human-only TTY merge attestation, read-only reviewer allowlist check. |
 | `batch-integrate` | Optional: merge card branches in an ephemeral worktree, derive conventional PR metadata, lint the PR contract. |
-| `kanban-ops` | Optional: read-only board statistics, stall observer (`hermes flow observe`), profile scaffolding, bundled workflow skills. |
+| `kanban-ops` | Optional: read-only board statistics, stall observer (`hermes flow observe`), profile scaffolding and guided host setup (`hermes flow init`), bundled workflow skills. |
 
 Nothing here patches `hermes-agent`. Kanban is read through SQLite read-only
 (`mode=ro`, `PRAGMA query_only=ON`), the `hermes kanban` CLI, and the
@@ -17,18 +17,75 @@ Nothing here patches `hermes-agent`. Kanban is read through SQLite read-only
 
 ## Install
 
-Each module is a separate plugin directory in this monorepo:
+Each module is a separate plugin directory in this monorepo. Install the three
+host plugins disabled, scaffold the host from `kanban-ops`, then enable the
+gate and `role-guard`. `role-guard` is enabled last because it fails closed:
+enabled without a usable role config, every tool call is blocked with
+`CONFIG_INVALID`, and any profile that maps to no role is denied with
+`UNMAPPED_PROFILE`.
 
 ```bash
-hermes plugins install <owner>/hermes-interlock#role-guard
-hermes plugins install <owner>/hermes-interlock#worktree-gate
-hermes plugins enable role-guard worktree-gate
+# 1. Install the plugins disabled, then enable kanban-ops so `hermes flow` exists.
+hermes plugins install --no-enable snailsmial/hermes-interlock#kanban-ops
+hermes plugins install --no-enable snailsmial/hermes-interlock#worktree-gate
+hermes plugins install --no-enable snailsmial/hermes-interlock#role-guard
+hermes plugins enable kanban-ops
+
+# 2. Preview the host setup: map every profile from `hermes profile list`
+#    (including `default`) to a role or to operator. Writes nothing.
+hermes flow init \
+  --map orchestrator=<orchestrator-profile> \
+  --map builder=<builder-profile> \
+  --map reviewer=<reviewer-profile> \
+  --map scout=<scout-profile> \
+  --operator <operator-profile> \
+  --project . --base-branch dev
+
+# 3. Re-run the same command with --apply appended. It writes, never
+#    overwriting: <hermes_root>/role-guard.yaml,
+#    <hermes_root>/.agents/<role>/SOUL.md and role-guard.fragment.yaml,
+#    and a missing project AGENTS.md.
+
+# 4. Check readiness (exit 0 when every check is ready).
+hermes flow init --check
+
+# 5. Enable the gate, create the receipt key, then enable role-guard last.
+hermes plugins enable worktree-gate
+hermes gate keygen
+hermes plugins enable role-guard
 ```
 
-Plugins install disabled; `hermes plugins enable` is required before a hook or
-CLI command becomes active. Multi-profile hosts should run `hermes flow init`
-(kanban-ops) so every worker profile gets the symlink, the enable flag, and one
-shared config file instead of five drifting copies.
+`hermes flow init` previews by default and writes only with `--apply`; it never
+overwrites an existing file. It builds `role-guard.yaml` only from explicit
+`--map`/`--operator` flags and never guesses a role from a profile name — every
+host profile it lists (always including the root `default` profile) must be
+named for `--check` to report ready. It prints the plugin install, `gate keygen`
+and enable commands for you to run (enabling `role-guard` last) and never
+executes them; it supports macOS (`darwin`) and Linux only.
+
+Two fail-closed outcomes are intended but surprising on a first install:
+enabling `role-guard` without a valid role config (`<hermes_root>/role-guard.yaml`
+or a `plugins.role-guard` block in `config.yaml`) blocks every tool call with
+`CONFIG_INVALID` before the kill switch, and a profile mapped to neither a role
+nor `operator_profiles` is denied on its first tool call with `UNMAPPED_PROFILE`
+(tier 1, not affected by the kill switch). That is why the steps above map every
+profile first and enable `role-guard` last. Operator profiles are exempt from
+the role tier (only `always_enforced` applies) but not from the receipt-key read
+protection below.
+
+To configure a single-profile host by hand, skip `hermes flow init`: copy
+[`role-guard/role-guard.example.yaml`](role-guard/role-guard.example.yaml) to
+`<hermes_root>/role-guard.yaml` and replace the profile names, install and
+enable `worktree-gate`, run `hermes gate keygen`, then install and enable
+`role-guard`.
+
+### Supported platforms
+
+| Platform | Status | CI |
+| --- | --- | --- |
+| Linux | Supported | `ubuntu-latest`: lint (`ruff check`, `ruff format --check`), tests on Python 3.11 and 3.13, `hermes plugins validate` + `doctor` per module on 3.13 |
+| macOS | Supported | `macos-latest`: tests on Python 3.13 on pushes to `main`/`dev`, the weekly schedule and `workflow_dispatch`, skipped on pull requests; plugin validation runs on Ubuntu |
+| Windows | Not claimed | `windows-latest`: `test-windows` runs each module's tests and `validate-windows` runs `hermes plugins validate` + `doctor`, both on Python 3.13. The jobs are configured (GH #23), but no hosted Windows run has been observed green yet, so native Windows support is not claimed. `hermes flow init` refuses Windows (`darwin` and `linux` only). |
 
 ## Disclosure (what these plugins actually do)
 
@@ -41,9 +98,12 @@ shared config file instead of five drifting copies.
   creates/removes `git worktree`s and writes verification logs plus
   HMAC-SHA256 receipts under a host-shared state directory.
 - `batch-integrate` merges branches in a temporary worktree, pushes branches,
-  and calls the `gh` CLI to open PRs.
-- `kanban-ops` only reads board SQLite; `hermes flow observe` is read-only by
-  design (the local auto-repair path is intentionally not shipped).
+  and calls the `gh` CLI to open PRs only behind `--open-pr`.
+- `kanban-ops` reads board SQLite read-only; `hermes flow observe` is read-only
+  by design (the local auto-repair path is intentionally not shipped).
+  `hermes flow init` previews by default and writes only with `--apply`
+  (`role-guard.yaml`, role `SOUL.md` files and fragments, and a missing project
+  `AGENTS.md`; never overwrites).
 
 ## Threat model (read before trusting receipts)
 
@@ -51,9 +111,22 @@ shared config file instead of five drifting copies.
 If the key file is readable by the same OS user that runs the agent, the MAC
 proves **integrity only**: it detects corruption and accidental edits, not a
 hostile agent, which could read the key and sign its own receipt. Real
-authentication needs a separate OS UID or the OS keychain. `role-guard`'s
-`protected_read_patterns` (which always includes the configured key path) only
-raises the cost of a lazy read; it is not a boundary.
+authentication needs a separate OS UID or the OS keychain.
+
+`role-guard` protects the receipt key by name for every profile, operators
+included: `<hermes_root>/worktree-gate/receipt.key`, `<state_dir>/receipt.key`
+for `state_dir` in `<hermes_root>/worktree-gate.yaml` or
+`HERMES_GATE_STATE_DIR`, and the key file named by
+`HERMES_GATE_EVIDENCE_KEY_FILE` (deprecated alias
+`HERMES_REVIEW_EVIDENCE_KEY_FILE`) or `evidence_key_file` in
+`<hermes_root>/worktree-gate.yaml`. `protected_read_patterns` is an extension
+list, never the whole policy — its default `[]` cannot disable key protection.
+File-tool paths are normalised before matching, and obvious shell commands
+naming a key path are denied (`READ_BLOCKED`), but the shell check is **best
+effort**: globs, `cd` chains, command substitution, `sh -c`, scripts and env
+indirection can still name the file in ways the parser cannot resolve (gate
+binaries keep access). It raises the cost of a casual read; it is not
+authentication and not a boundary.
 
 Receipts are only ever produced by the verification process itself. There is no
 public command that signs an arbitrary verdict, and `keygen` refuses to
@@ -67,8 +140,18 @@ ruff check .
 hermes plugins validate ./role-guard
 ```
 
-CI runs the test suite on `ubuntu-latest` and `macos-latest`; catalog admission
-(`hermes plugins validate`) runs per subdirectory.
+CI runs on pushes to `main`/`dev`, pull requests, a weekly schedule and
+`workflow_dispatch`:
+
+- `ci` — lint (`ruff check`, `ruff format --check`) on Ubuntu; tests on Ubuntu
+  (Python 3.11 and 3.13), macOS (3.13; skipped on pull requests), and Windows
+  (3.13, one job per module).
+- `plugin-validate` — `hermes plugins validate` + `doctor` per module
+  subdirectory on Ubuntu, and on Windows in a separate job. The Ubuntu matrix
+  varies only `subdir`, so the `validate (<subdir>)` check names stay stable.
+
+Windows jobs are configured but no hosted Windows run has been observed green
+yet; native Windows support is not claimed until one is.
 
 ## License
 
