@@ -1,14 +1,18 @@
 import os
 import stat
+import subprocess
 
 import pytest
-from worktree_gate import evidence
+from worktree_gate import _platform, evidence
 from worktree_gate.errors import ContractError
 
 
 def test_keygen_is_private_and_never_overwrites(tmp_path):
     path = evidence.keygen(tmp_path / "receipt.key")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "nt":
+        assert _platform.key_permissions_ok(path)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert len(path.read_bytes()) >= evidence.KEY_MIN_BYTES
     with pytest.raises(ContractError) as exc:
         evidence.keygen(path)
@@ -19,7 +23,10 @@ def test_keygen_is_private_and_never_overwrites(tmp_path):
 def test_validate_key_rejects_unsafe_keys(tmp_path):
     loose = tmp_path / "loose.key"
     loose.write_bytes(b"k" * 40)
-    os.chmod(loose, 0o644)
+    if os.name == "nt":
+        subprocess.run(["icacls", str(loose), "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+    else:
+        os.chmod(loose, 0o644)
     with pytest.raises(ContractError):
         evidence.validate_key(loose)
 
