@@ -20,6 +20,7 @@ GIT_IDENTITY = (
 )
 
 PREDICATE_V2 = "https://hermes-interlock.dev/worktree-gate/receipt/v2"
+IS_WINDOWS = os.name == "nt"
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -95,6 +96,22 @@ def make_key(path: Path) -> bytes:
     finally:
         os.close(fd)
     return key
+
+
+def loosen_key(path: Path) -> None:
+    """Widen a key's permissions to every user, the way the host OS records it.
+
+    Windows' chmod only toggles the read-only attribute and leaves the DACL
+    untouched, so the ACL has to be widened explicitly for a rejection test.
+    """
+    if IS_WINDOWS:
+        subprocess.run(
+            ["icacls", str(path), "/grant", "*S-1-1-0:(R)"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        path.chmod(0o644)
 
 
 def keyid(key: bytes) -> str:
