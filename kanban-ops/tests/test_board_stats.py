@@ -1,3 +1,4 @@
+import os
 import sqlite3
 
 import board_stats
@@ -37,7 +38,9 @@ def test_open_readonly_uses_mode_ro_uri(make_board, monkeypatch):
 
 
 def test_open_readonly_handles_uri_special_characters_without_creating_files(tmp_path):
-    odd = tmp_path / "a#b?c%d"
+    # platform: '?' is illegal in Windows filenames; keep it in the POSIX case only.
+    name = "a#b c%d" if os.name == "nt" else "a#b?c%d"
+    odd = tmp_path / name
     odd.mkdir()
     db = odd / "kanban.db"
     conn = sqlite3.connect(db)
@@ -49,7 +52,7 @@ def test_open_readonly_handles_uri_special_characters_without_creating_files(tmp
     text, code = board_stats.report(str(db))
     assert code == 0
     assert "tasks: 1 total, 1 open" in text
-    assert [p.name for p in tmp_path.iterdir()] == ["a#b?c%d"]
+    assert [p.name for p in tmp_path.iterdir()] == [name]
 
 
 def test_open_readonly_sets_query_only_and_refuses_writes(make_board):
