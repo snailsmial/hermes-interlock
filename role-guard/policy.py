@@ -677,9 +677,98 @@ class Policy:
         self._always = self._compile(config.always_control_patterns, "always_control_patterns")
         self._worker = self._compile(config.worker_control_patterns, "worker_control_patterns")
         self._code = self._compile(config.protected_control_code_patterns, "protected_control_code_patterns")
-        self._read = self._compile(config.protected_read_patterns, "protected_read_patterns")
+        self._key_paths = self._protected_key_paths()
+        self._key_read = self._compile(
+            tuple(re.escape(path) + "$" for path in self._key_paths), "protected_read_patterns"
+        )
+        self._read = [*self._key_read, *self._compile(config.protected_read_patterns, "protected_read_patterns")]
         self._db = self._compile(config.protected_db_patterns, "protected_db_patterns")
         self._env = self._compile(config.guarded_env_patterns, "guarded_env_patterns")
+
+    def _gate_shared_config(self) -> Mapping[str, Any]:
+        path = self.root / "worktree-gate.yaml"
+        try:
+            import yaml
+        except ImportError:
+            return {}
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return {}
+        return data if isinstance(data, Mapping) else {}
+
+    def _canonical_key_path(self, path: str) -> str | None:
+        text = str(path).strip()
+        if not text:
+            return None
+        return _norm(_PATH.abspath(_PATH.expanduser(text)))
+
+    def _read_path(self, value: str) -> str:
+        return _norm(_PATH.abspath(_PATH.expanduser(value)))
+
+    _SHELL_ENV_VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+    def _expand_shell_env(self, token: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1) or match.group(2)
+            return self.env.get(name, match.group(0))
+
+        return self._SHELL_ENV_VAR.sub(replace, token)
+
+    def _shell_key_read(self, command: str, args: Mapping[str, Any]) -> str | None:
+        raw_workdir = args.get("workdir")
+        if isinstance(raw_workdir, str) and raw_workdir.strip():
+            workdir = self._read_path(raw_workdir.strip())
+        else:
+            workdir = _norm(_PATH.abspath(os.getcwd()))
+        for tokens in sh.commands(command):
+            index = 0
+            while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
+                index += 1
+            if index >= len(tokens):
+                continue
+            if _PATH.basename(tokens[index]) in GATE_BINARIES:
+                continue
+            for token in tokens[index + 1 :]:
+                if token in {">", ">>", "&>", "<", "<<"}:
+                    continue
+                candidate = token
+                if token.startswith("-"):
+                    if "=" not in token:
+                        continue
+                    candidate = token.split("=", 1)[1]
+                    if not candidate:
+                        continue
+                expanded = self._expand_shell_env(candidate)
+                if not expanded:
+                    continue
+                resolved = expanded if _PATH.isabs(expanded) else _PATH.join(workdir, expanded)
+                if self._match(self._key_read, self._read_path(resolved)):
+                    return token
+        return None
+
+    def _protected_key_paths(self) -> tuple[str, ...]:
+        shared = self._gate_shared_config()
+        candidates: list[str] = [_PATH.join(str(self.root), "worktree-gate", "receipt.key")]
+        shared_state = shared.get("state_dir")
+        if isinstance(shared_state, str) and shared_state.strip():
+            candidates.append(_PATH.join(shared_state.strip(), "receipt.key"))
+        env_state = self.env.get("HERMES_GATE_STATE_DIR", "").strip()
+        if env_state:
+            candidates.append(_PATH.join(env_state, "receipt.key"))
+        for name in ("HERMES_GATE_EVIDENCE_KEY_FILE", "HERMES_REVIEW_EVIDENCE_KEY_FILE"):
+            value = self.env.get(name, "").strip()
+            if value:
+                candidates.append(value)
+        shared_key = shared.get("evidence_key_file")
+        if isinstance(shared_key, str) and shared_key.strip():
+            candidates.append(shared_key.strip())
+        result: list[str] = []
+        for candidate in candidates:
+            canonical = self._canonical_key_path(candidate)
+            if canonical and canonical not in result:
+                result.append(canonical)
+        return tuple(result)
 
     # ---------------------------------------------------------------- helpers
     def _record_error(self, error: ConfigError) -> None:
@@ -842,8 +931,13 @@ class Policy:
         if tool_name in READ_TOOLS:
             for key in ("path", "file_path"):
                 value = args.get(key)
-                if isinstance(value, str) and self._match(self._read, _norm(value)):
+                if isinstance(value, str) and self._match(self._read, self._read_path(value)):
                     return _deny("READ_BLOCKED", f"{value} matches protected_read_patterns.")
+
+        if tool_name == "terminal":
+            shell_hit = self._shell_key_read(command, args)
+            if shell_hit:
+                return _deny("READ_BLOCKED", f"{shell_hit} is a protected receipt key path.")
 
         if tool_name == "kanban_create":
             title = str(args.get("title") or "")

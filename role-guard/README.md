@@ -142,7 +142,40 @@ destination of `cp`/`mv` counts.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the
-contract tier applies to it.
+contract tier applies to it — including the receipt-key read protection above.
+
+## Receipt key read protection
+
+Tier 1 also blocks reads of the worktree-gate receipt key for **every profile,
+including operator profiles**. `protected_read_patterns` is an extension list,
+never the whole policy: its default `[]` cannot disable the key protection.
+The paths always protected are:
+
+- `<hermes_root>/worktree-gate/receipt.key`, even when the gate is pointed at a
+  relocated key;
+- `<state_dir>/receipt.key` for `state_dir` in `<hermes_root>/worktree-gate.yaml`
+  and for `HERMES_GATE_STATE_DIR`;
+- `HERMES_GATE_EVIDENCE_KEY_FILE`, its deprecated alias
+  `HERMES_REVIEW_EVIDENCE_KEY_FILE`, and `evidence_key_file` in
+  `<hermes_root>/worktree-gate.yaml`.
+
+The shared `worktree-gate.yaml` is read as data (the guard does not import
+`worktree-gate`); a missing or malformed file simply adds no configured paths
+and the default key path stays protected. Read paths are normalised (relative
+paths, `~` and `..` included) before matching, and configured key paths are
+normalised the same way. `read_file` and `search_files` hits are denied with
+`READ_BLOCKED`.
+
+Obvious shell commands that name a protected key path (`cat`, `head`, `grep`,
+`sed -n`, `base64`, interpreters given the path as an argument, redirects, …)
+are also denied with `READ_BLOCKED`, with simple `$VAR` expansion and the
+command's `workdir`; `hermes gate` and the other gate binaries keep access so
+the gate can still use the key. This shell check is **best effort**: globs,
+`cd` chains, command substitution, `sh -c` strings, scripts and env indirection
+can still name the file in ways the parser does not resolve. It raises the cost
+of a casual read; it is not authentication and not a boundary. Any process
+running as the same OS user can still open the key directly, so enforce file
+permissions (`0600`) when that threat matters.
 
 This is defense-in-depth, not a sandbox. A process in the same OS UID can reach
 the same files another way; use OS permissions when that matters.
