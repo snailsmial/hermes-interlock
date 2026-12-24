@@ -602,12 +602,12 @@ def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
     assert "RECEIPT_KEY_UNAVAILABLE" in capsys.readouterr().err
 
 
-def test_verify_rejects_functional_only_until_implemented(monkeypatch, tmp_path, capsys):
+def test_verify_rejects_removed_functional_only_flag(monkeypatch, tmp_path, capsys):
     _setup_cli(monkeypatch, tmp_path)
-    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--functional-only"])
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "NOT_IMPLEMENTED" in err
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--functional-only"])
+    assert exc.value.code == 2
+    assert "--functional-only" in capsys.readouterr().err
 
 
 def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(monkeypatch, tmp_path, capsys):

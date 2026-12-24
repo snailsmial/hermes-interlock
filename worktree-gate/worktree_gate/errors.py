@@ -40,11 +40,14 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "HARVEST_NOT_ANCESTOR": "The approved merge is not an ancestor of the target ref.",
     "REF_UNRESOLVED": "The configured target ref is not a resolvable commit in this repository.",
     "WORKTREE_AMBIGUOUS": "Layout is ambiguous; refusing to guess.",
-    "NOT_IMPLEMENTED": "This subcommand is not implemented in this build.",
     "POSIX_SHELL_MISSING": (
         "No POSIX shell is available to run presets; install Git for Windows or configure HERMES_GATE_SHELL."
     ),
     "PLATFORM_UNSUPPORTED": "This host platform cannot provide the isolation the command requires.",
+    "CONFIG_INVALID": "role-guard.yaml is missing, unreadable or malformed.",
+    "UNMAPPED_PROFILE": "Profile is not mapped to a role in role-guard.yaml.",
+    "ALLOWLIST_OPERATOR_ONLY": "A role allowlist grants an operator-only subcommand.",
+    "USAGE": "The command could not be dispatched.",
 }
 
 
