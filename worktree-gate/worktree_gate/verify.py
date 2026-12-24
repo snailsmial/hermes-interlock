@@ -11,38 +11,38 @@ the host lock.
 Child environment: the preset process gets ``SAFE_ENV`` (plus the host's
 ``extra_safe_env`` and the preset's host-only ``env_by_profile`` names) and
 ``HERMES_EVIDENCE_DIR``. Nothing else is inherited, so an agent's tokens and
-cloud credentials never reach a build script. ``/bin/sh`` itself adds ``PWD``,
-``SHLVL`` and ``_`` (the macOS loader adds ``__CF_USER_TEXT_ENCODING``); none of
-those carries parent environment data.
+cloud credentials never reach a build script. The resolved POSIX shell
+(``/bin/sh`` on POSIX, a configured Git for Windows shell on Windows) itself
+adds ``PWD``, ``SHLVL`` and ``_`` (the macOS loader adds
+``__CF_USER_TEXT_ENCODING``); none of those carries parent environment data.
 
-Timeout: the preset runs with ``start_new_session=True`` so it is a process
-group leader. On timeout the whole group gets ``SIGTERM``, then ``SIGKILL``
-after ``grace_seconds``; the direct child is always reaped, and the stream
-readers are joined, so no zombie or orphan survives - including children of
-``cleanup_hooks``, which are supervised the same way.
+Timeout: on POSIX the preset runs with ``start_new_session=True`` so it is a
+process group leader; the whole group gets ``SIGTERM``, then ``SIGKILL`` after
+``grace_seconds``. On Windows the child is placed in a Job Object with
+``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` and closing the job kills the tree.
+The direct child is always reaped, and pipes are drained until closed, so no
+zombie or orphan survives - including children of ``cleanup_hooks``, which are
+supervised the same way.
 
-Output: stdout and stderr are drained concurrently by reader threads, written
-to ``stdout.log`` / ``stderr.log`` inside the run's evidence directory, and
-truncated at ``max_capture_bytes`` per stream (the rest is still read and
-dropped, so a chatty preset cannot deadlock on a full pipe). Both paths are
-returned in :attr:`Result.output_paths` so a receipt can point at them.
+Output: stdout and stderr are drained concurrently (``selectors`` on POSIX,
+reader threads on Windows), written to ``stdout.log`` / ``stderr.log`` inside
+the run's evidence directory, and truncated at ``max_capture_bytes`` per stream
+(the rest is still read and dropped, so a chatty preset cannot deadlock on a
+full pipe). Both paths are returned in :attr:`Result.output_paths` so a receipt
+can point at them.
 """
 
 from __future__ import annotations
 
-import fcntl
 import os
-import selectors
-import signal
-import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
 
+from . import _platform
 from .errors import ContractError
 from .manifest import BOARD_SLUG, PRESET_NAME, Preset
 from .worktrees import validate_task
@@ -95,27 +95,19 @@ def preset_lock_path(state_dir: Path | str, preset: str) -> Path:
 
 @contextmanager
 def _flock(path: Path, timeout_seconds: float, what: str):
-    """Exclusive ``flock`` with a bounded wait; ``LOCK_TIMEOUT`` when it expires."""
+    """Host-wide exclusive lock with a bounded wait; ``LOCK_TIMEOUT`` when it expires."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        deadline = time.monotonic() + max(float(timeout_seconds), 0.0)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise ContractError("LOCK_TIMEOUT", f"{what} ({path})") from exc
-                time.sleep(0.05)
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()} {what}\n".encode())
-        yield
-    finally:
+        _platform.lock_exclusive(fd, timeout=timeout_seconds, path=path, what=what)
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _platform.write_lock_owner(fd, f"{os.getpid()} {what}\n")
+            yield
         finally:
-            os.close(fd)
+            _platform.unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _child_env(
@@ -133,73 +125,6 @@ def _child_env(
     return child
 
 
-@dataclass
-class _StreamSink:
-    pipe: IO[bytes]
-    handle: IO[bytes]
-    written: int = 0
-
-
-def _drain_once(selector: selectors.BaseSelector, limit: int, select_timeout: float | None) -> None:
-    """Drain all immediately readable bytes up to ``limit`` per stream."""
-    for key, _ in selector.select(select_timeout):
-        state: _StreamSink = key.data
-        fd = key.fd
-        while True:
-            try:
-                chunk = os.read(fd, CHUNK_BYTES)
-            except BlockingIOError:
-                break
-            except OSError:
-                chunk = b""
-            if not chunk:
-                selector.unregister(state.pipe)
-                break
-            room = limit - state.written
-            if room > 0:
-                state.handle.write(chunk[:room])
-                state.written += min(len(chunk), room)
-
-
-def _drain_until(
-    selector: selectors.BaseSelector,
-    limit: int,
-    deadline: float | None,
-    proc: subprocess.Popen[bytes] | None = None,
-) -> tuple[bool, int | None]:
-    """Drain pipes until EOF or ``deadline``; when ``proc`` is set, stop when it exits or times out."""
-    while True:
-        if proc is not None:
-            rc = proc.poll()
-            if rc is not None:
-                if selector.get_map():
-                    _drain_once(selector, limit, 0.0)
-                return False, rc
-        elif not selector.get_map():
-            return False, None
-
-        remaining = None if deadline is None else deadline - time.monotonic()
-        if remaining is not None and remaining <= 0:
-            return True, proc.poll() if proc is not None else None
-
-        if selector.get_map():
-            wait = remaining if proc is None else 0.05 if remaining is None else min(remaining, 0.05)
-            _drain_once(selector, limit, wait)
-        else:
-            assert proc is not None
-            try:
-                return False, proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                return True, None
-
-
-def _kill_group(pid: int, sig: int) -> None:
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def _supervise(
     command: str,
     *,
@@ -211,66 +136,17 @@ def _supervise(
     grace_seconds: float,
     max_capture_bytes: int,
 ) -> tuple[int, bool]:
-    """Run ``command`` in its own session; return ``(exit_code, timed_out)``."""
-    proc = subprocess.Popen(
-        ["/bin/sh", "-c", command],
-        cwd=str(cwd),
-        env=dict(env),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
+    """Run ``command`` under the host platform's sandbox; return ``(exit_code, timed_out)``."""
+    return _platform.supervise(
+        command,
+        cwd=cwd,
+        env=env,
+        out_path=out_path,
+        err_path=err_path,
+        timeout=timeout,
+        grace_seconds=grace_seconds,
+        max_capture_bytes=max_capture_bytes,
     )
-    assert proc.stdout is not None and proc.stderr is not None
-    pipes = (proc.stdout, proc.stderr)
-    timed_out = False
-    killed = False
-    exit_code = TIMEOUT_EXIT_CODE
-    with ExitStack() as stack:
-        sel = stack.enter_context(selectors.DefaultSelector())
-        for pipe, sink_path in zip(pipes, (out_path, err_path), strict=True):
-            os.set_blocking(pipe.fileno(), False)
-            handle = stack.enter_context(sink_path.open("wb"))
-            sel.register(pipe, selectors.EVENT_READ, data=_StreamSink(pipe=pipe, handle=handle))
-        try:
-            deadline = None if timeout is None else time.monotonic() + max(float(timeout), 0.0)
-            timed_out, rc = _drain_until(sel, max_capture_bytes, deadline, proc)
-            if timed_out:
-                _kill_group(proc.pid, signal.SIGTERM)
-                grace_deadline = time.monotonic() + max(float(grace_seconds), 0.0)
-                _, rc = _drain_until(sel, max_capture_bytes, grace_deadline, proc)
-                if rc is None:
-                    _kill_group(proc.pid, signal.SIGKILL)
-                    killed = True
-                    try:
-                        proc.wait(timeout=grace_seconds)
-                    except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL to the group always lands
-                        pass
-                exit_code = TIMEOUT_EXIT_CODE
-            else:
-                assert rc is not None
-                exit_code = int(rc)
-            # platform: orphans outside the pgid (e.g. setsid) are dropped when the grace window expires
-            if not killed and sel.get_map():
-                _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
-            if sel.get_map():
-                _kill_group(proc.pid, signal.SIGKILL)
-                _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
-        finally:
-            if proc.poll() is None:  # pragma: no cover - defensive reap on unexpected interrupt
-                _kill_group(proc.pid, signal.SIGKILL)
-                proc.wait()
-            for pipe in pipes:
-                try:
-                    if not pipe.closed and pipe.fileno() in sel.get_map():
-                        sel.unregister(pipe)
-                except (KeyError, ValueError):
-                    pass
-                try:
-                    pipe.close()
-                except OSError:  # pragma: no cover - closing twice is harmless
-                    pass
-    return exit_code, timed_out
 
 
 def _validate_run_names(board: str, task: str, preset: str) -> None:

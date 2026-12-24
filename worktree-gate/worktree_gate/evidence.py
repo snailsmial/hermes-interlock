@@ -44,13 +44,13 @@ import json
 import os
 import re
 import secrets
-import stat
 import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from . import _platform
 from .errors import ContractError
 from .manifest import BOARD_SLUG, PRESET_NAME
 from .worktrees import validate_task
@@ -85,8 +85,8 @@ def validate_key(path: str | Path, *, forbidden_roots: tuple[Path, ...] = ()) ->
         except ValueError:
             continue
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"key must live outside {root}")
-    if stat.S_IMODE(candidate.stat().st_mode) & 0o077:
-        raise ContractError("RECEIPT_KEY_UNAVAILABLE", "key must be mode 0600")
+    if not _platform.key_permissions_ok(candidate):
+        raise ContractError("RECEIPT_KEY_UNAVAILABLE", _platform.key_permission_detail())
     key = candidate.read_bytes()
     if len(key) < KEY_MIN_BYTES:
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"key must be at least {KEY_MIN_BYTES} bytes")
@@ -99,10 +99,10 @@ def keygen(out: str | Path, *, force: bool = False) -> Path:
     if path.exists() and not force:
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"{path} already exists; refusing to overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if force else os.O_EXCL)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if force else os.O_EXCL) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, KEY_MODE)
     try:
-        os.fchmod(fd, KEY_MODE)
+        _platform.restrict_key(path)
         os.write(fd, secrets.token_bytes(KEY_MIN_BYTES))
     finally:
         os.close(fd)

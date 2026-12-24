@@ -15,14 +15,13 @@ from __future__ import annotations
 
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import config
+from . import _platform, config
 from .errors import ContractError
 from .manifest import BoardManifest, Preset
 
@@ -43,6 +42,7 @@ DEFAULT_TIMEOUT_SECONDS = 900
 TIMEOUT_EXIT_CODE = 124
 GRACE_SECONDS = 5.0
 MAX_OUTPUT_CHARS = 4000
+MAX_CAPTURE_BYTES = 1024 * 1024
 TEMP_PREFIX = "hermes-integrate-"
 
 # platform: merge commits get a fixed identity and no repo hook; the committer
@@ -117,11 +117,11 @@ def _verify(branches: Sequence[str], preset: str, board: BoardManifest, env: Map
     return declared
 
 
-def _kill_group(pid: int, sig: int) -> None:
+def _read_log(path: Path) -> str:
     try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def _run_preset(worktree: Path, preset: Preset, env: Mapping[str, str] | None) -> tuple[int, bool, str]:
@@ -129,31 +129,21 @@ def _run_preset(worktree: Path, preset: Preset, env: Mapping[str, str] | None) -
     child["HERMES_INTEGRATION"] = "1"
     cwd = worktree / preset.workdir if preset.workdir else worktree
     timeout = preset.timeout_seconds or DEFAULT_TIMEOUT_SECONDS
-    try:
-        proc = subprocess.Popen(
-            ["/bin/sh", "-c", preset.command],
-            cwd=str(cwd),
+    with tempfile.TemporaryDirectory(prefix="hermes-integrate-logs-") as logs:
+        out_path = Path(logs) / "stdout.log"
+        err_path = Path(logs) / "stderr.log"
+        exit_code, timed_out = _platform.supervise(
+            preset.command,
+            cwd=cwd,
             env=child,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
+            out_path=out_path,
+            err_path=err_path,
+            timeout=timeout,
+            grace_seconds=GRACE_SECONDS,
+            max_capture_bytes=MAX_CAPTURE_BYTES,
         )
-    except OSError as exc:
-        return 1, False, f"cannot start preset {preset.name}: {exc}"
-    timed_out = False
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_group(proc.pid, signal.SIGTERM)
-        try:
-            output, _ = proc.communicate(timeout=GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc.pid, signal.SIGKILL)
-            output, _ = proc.communicate()
-    exit_code = TIMEOUT_EXIT_CODE if timed_out else int(proc.returncode or 0)
-    return exit_code, timed_out, _tail(output or "")
+        output = _read_log(out_path) + _read_log(err_path)
+    return exit_code, timed_out, _tail(output)
 
 
 def _merge_and_verify(
