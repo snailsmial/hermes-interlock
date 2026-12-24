@@ -121,6 +121,8 @@ def _setup_cli(
     monkeypatch.setenv("HERMES_GATE_STATE_DIR", str(state))
     monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key))
     monkeypatch.setenv("HERMES_PROFILE", "builder")
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD", "HERMES_EVIDENCE_DIR"):
+        monkeypatch.delenv(name, raising=False)
     return home, state, repo, key
 
 
