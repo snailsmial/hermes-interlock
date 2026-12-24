@@ -74,14 +74,21 @@ def test_detect_host_treats_dangling_config_symlink_as_existing(tmp_path, monkey
     assert host.config_exists is True
 
 
-def test_list_profiles_reads_sorted_directories_only(tmp_path):
+def test_list_profiles_reads_sorted_directories_and_always_includes_default(tmp_path):
     root = tmp_path / "hermes"
     (root / "profiles" / "beta").mkdir(parents=True)
     (root / "profiles" / "alpha").mkdir()
     (root / "profiles" / ".hidden").mkdir()
     (root / "profiles" / "not-a-dir").write_text("x", encoding="utf-8")
-    assert host_setup.list_profiles(root) == ("alpha", "beta")
-    assert host_setup.list_profiles(tmp_path / "absent") == ()
+    assert host_setup.list_profiles(root) == ("alpha", "beta", "default")
+    assert host_setup.list_profiles(tmp_path / "absent") == ("default",)
+
+
+def test_unmapped_profiles_names_default_when_not_operator_or_mapped():
+    profiles = host_setup.list_profiles(Path("/nonexistent")) + ("shop", "ops")
+    mappings = {"builder": ("shop",)}
+    assert "default" in host_setup.unmapped_profiles(profiles, mappings, ("ops",))
+    assert host_setup.unmapped_profiles(profiles, mappings, ("ops", "default")) == ()
 
 
 def test_parse_mappings_accepts_repeatable_map_and_operator_flags():
@@ -173,6 +180,22 @@ def test_read_config_mappings_round_trips_the_generated_file():
         host_setup.read_config_mappings("roles: {}\n")
 
 
+def test_read_config_mappings_accepts_block_style_yaml_lists():
+    text = (
+        "roles:\n"
+        "  builder:\n"
+        "    profiles:\n"
+        "      - shop\n"
+        "      - shop-two\n"
+        "    mode: rw\n"
+        "operator_profiles:\n"
+        "  - default\n"
+    )
+    mappings, operators = host_setup.read_config_mappings(text)
+    assert mappings == {"builder": ("shop", "shop-two")}
+    assert operators == ("default",)
+
+
 def _snapshot(root: Path) -> dict[str, bytes]:
     if not root.exists():
         return {}
@@ -215,7 +238,7 @@ def _init_args(root: Path, project: Path, *extra: str) -> list[str]:
 
 
 def _mapped_args() -> list[str]:
-    return ["--map", "builder=shop", "--operator", "ops"]
+    return ["--map", "builder=shop", "--operator", "ops", "--operator", "default"]
 
 
 def test_cli_preview_writes_nothing_and_shows_files_contents_and_commands(tmp_path, monkeypatch, capsys):
@@ -235,7 +258,7 @@ def test_cli_preview_writes_nothing_and_shows_files_contents_and_commands(tmp_pa
     assert not (root / "plugins").exists()
     assert f"would write: {root / 'role-guard.yaml'}" in out
     assert 'profiles: ["shop"]' in out
-    assert 'operator_profiles: ["ops"]' in out
+    assert 'operator_profiles: ["default", "ops"]' in out
     assert f"would write: {root / '.agents' / 'builder' / 'SOUL.md'}" in out
     assert f"would write: {project / 'AGENTS.md'}" in out
     assert "main" in out
@@ -262,7 +285,7 @@ def test_cli_apply_writes_tree_and_second_apply_changes_nothing(tmp_path, monkey
     assert config.is_file()
     data = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert data["roles"]["builder"]["profiles"] == ["shop"]
-    assert data["operator_profiles"] == ["ops"]
+    assert data["operator_profiles"] == ["default", "ops"]
     assert (root / ".agents" / "builder" / "SOUL.md").is_file()
     assert (root / ".agents" / "builder" / "role-guard.fragment.yaml").is_file()
     assert (project / "AGENTS.md").is_file()
@@ -496,6 +519,22 @@ def test_cli_check_names_unmapped_profiles_and_exits_nonzero(tmp_path, monkeypat
     assert "result: not ready" in out
 
 
+def test_cli_check_accepts_a_hand_edited_block_style_config(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    _fake_host(monkeypatch, root, profiles=("shop",))
+    (root / "role-guard.yaml").write_text(
+        "roles:\n  builder:\n    profiles:\n      - shop\n    mode: rw\noperator_profiles:\n  - default\n",
+        encoding="utf-8",
+    )
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "ready: profiles" in out
+    assert "result: ready" in out
+
+
 def test_cli_check_unsupported_platform_exits_nonzero(tmp_path, monkeypatch, capsys):
     import kanban_ops_plugin as plugin
 
@@ -525,9 +564,66 @@ def test_cli_check_uses_flags_when_config_is_absent_to_report_mapping_gaps(tmp_p
             "builder=shop",
             "--operator",
             "ops",
+            "--operator",
+            "default",
         ]
     )
     out, err = capsys.readouterr()
     assert code == 1
     assert "not ready: role-guard.yaml" in out
     assert "ready: profiles" in out
+
+
+def test_cli_default_profile_is_reported_unmapped_before_enable_and_blocks_check(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root, profiles=("shop", "ops"))
+    args = _init_args(root, project, "--map", "builder=shop", "--operator", "ops", "--apply")
+    code = plugin.main(args)
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "unmapped profile(s): default" in out
+    assert out.index("unmapped profile(s): default") < out.index("hermes plugins enable role-guard")
+    assert out.strip().splitlines()[-1].strip() == "hermes plugins enable role-guard"
+    check = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    check_out, _ = capsys.readouterr()
+    assert check == 1
+    assert "not ready: profiles" in check_out
+    assert "unmapped profile(s): default" in check_out
+    assert "result: not ready" in check_out
+
+
+def test_cli_without_hermes_on_path_refuses_deterministically(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(host_setup.sys, "platform", "linux")
+    monkeypatch.setattr(host_setup.shutil, "which", lambda _name: None)
+    code = plugin.main(_init_args(root, project, "--map", "builder=shop", "--apply"))
+    out, err = capsys.readouterr()
+    assert code == 2
+    assert "hermes" in err
+    assert "next steps" not in out
+    assert _snapshot(root) == {}
+    assert not (project / "AGENTS.md").exists()
+
+
+def test_cli_validates_roles_before_preflight(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(host_setup.sys, "platform", "linux")
+    monkeypatch.setattr(host_setup.shutil, "which", lambda _name: None)
+    code = plugin.main(["init", "--hermes-root", str(root), "--project", str(project), "--roles", "juggler"])
+    out, err = capsys.readouterr()
+    assert code == 2
+    assert "juggler" in err
+    assert out == ""
+    assert _snapshot(root) == {}

@@ -58,11 +58,13 @@ enable commands (with enabling `role-guard` last).
    the installed `hermes --version` against the manifest's `requires_hermes`,
    `git`, optional `gh`, and whether `role-guard.yaml` already exists. A
    blocking failure stops before any preview or write and exits 2.
-2. **Explicit mapping:** lists the host's profiles and requires repeatable
-   `--map <role>=<profile>` and `--operator <profile>` flags. It never guesses
-   a role from a profile name; unmatched host profiles are reported as
-   `unmapped profile(s): …` before the enable command, and `--check` fails
-   while any remain.
+2. **Explicit mapping:** lists the host's profiles — including the root
+   `default` profile the host uses when no profile directory is active — and
+   requires repeatable `--map <role>=<profile>` and `--operator <profile>`
+   flags. It never guesses a role from a profile name and never adds a profile
+   (including `default`) to `operator_profiles` on its own; unmatched host
+   profiles are reported as `unmapped profile(s): …` before the enable command,
+   and `--check` fails while any remain.
 3. **Preview by default:** prints the exact paths and contents that would be
    written (plus the existing-versus-proposed diff when `role-guard.yaml`
    already exists). Nothing is written without `--apply`.

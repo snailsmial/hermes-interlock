@@ -152,7 +152,7 @@ def test_sorted_roles_make_the_contract_order_stable(tmp_path):
     assert first == second
 
 
-def test_cli_init_writes_the_tree(roots, capsys):
+def test_cli_init_writes_the_tree(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots
@@ -181,7 +181,7 @@ def test_cli_init_writes_the_tree(roots, capsys):
     assert capsys.readouterr().out.strip()
 
 
-def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys):
+def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots

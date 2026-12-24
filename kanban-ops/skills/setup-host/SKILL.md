@@ -35,10 +35,11 @@ kanban roles, or when `hermes flow init --check` reports a host is not ready.
    hermes flow init
    ```
 
-   This lists the platform and Hermes version preflight, the host profiles, and
-   the exact files a setup would preview. With no mapping flags it exits 2 and
-   lists the profiles it found; ask the operator which profile fills each role
-   and which profile is the operator.
+   This lists the platform and Hermes version preflight, the host profiles
+   (including the root `default` profile), and the exact files a setup would
+   preview. With no mapping flags it exits 2 and lists the profiles it found;
+   ask the operator which profile fills each role and which profile is the
+   operator, including whether the `default` profile should be an operator.
 
    To report readiness only, run:
 
@@ -74,4 +75,5 @@ kanban roles, or when `hermes flow init --check` reports a host is not ready.
 
 - Do not run `--apply`, install or enable plugins, generate keys, or edit the
   host policy file on the operator's behalf.
-- Do not derive role mappings from profile names or silent defaults.
+- Do not derive role mappings from profile names or silent defaults, and never
+  assume `default` is an operator without the operator saying so.

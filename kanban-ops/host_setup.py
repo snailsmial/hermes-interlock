@@ -20,6 +20,9 @@ except ImportError:  # pragma: no cover
 PLUGIN_DIR = Path(__file__).resolve().parent
 CONFIG_FILENAME = "role-guard.yaml"
 PROFILES_DIRNAME = "profiles"
+# The host resolves a root session with no profile directory to this name, so it is
+# always a host profile that needs an explicit --map or --operator decision.
+ROOT_PROFILE = "default"
 SUPPORTED_PLATFORMS = ("darwin", "linux")
 ROLE_NAMES = ("builder", "orchestrator", "reviewer", "scout")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -27,33 +30,6 @@ REQUIRES_RE = re.compile(r"^requires_hermes:\s*['\"]?([^'\"\s#]+)", re.MULTILINE
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 REQUIREMENT_RE = re.compile(r"^>=\s*(\d+(?:\.\d+)*)\Z")
 REPO_RE = re.compile(r"https://github\.com/([^/\s]+)/([^/\s]+)")
-
-ROLE_SPECS: dict[str, dict[str, object]] = {
-    "builder": {"mode": "rw", "allow_push": False},
-    "orchestrator": {
-        "mode": "docs_only",
-        "write_globs": [".planning/**"],
-        "allow_push": False,
-        "worktree_boundary": False,
-    },
-    "reviewer": {
-        "mode": "readonly",
-        "allow_push": False,
-        "allowed_runners": {
-            "hermes-gate": ["verify", "collect", "review-run"],
-            "worktree_gate": ["verify", "collect", "review-run"],
-            "hermes": ["gate"],
-            "verify-preset": ["*"],
-            "review-run": ["*"],
-        },
-    },
-    "scout": {
-        "mode": "rw",
-        "scratch_only": True,
-        "allow_push": False,
-        "worktree_boundary": False,
-    },
-}
 
 
 class SetupError(ValueError):
@@ -133,10 +109,11 @@ def _probe_hermes_version() -> str | None:
 
 
 def list_profiles(hermes_root: Path) -> tuple[str, ...]:
+    names = {ROOT_PROFILE}
     root = hermes_root / PROFILES_DIRNAME
-    if not root.is_dir():
-        return ()
-    return tuple(sorted(entry.name for entry in root.iterdir() if entry.is_dir() and not entry.name.startswith(".")))
+    if root.is_dir():
+        names.update(entry.name for entry in root.iterdir() if entry.is_dir() and not entry.name.startswith("."))
+    return tuple(sorted(names))
 
 
 def detect_host(hermes_root: Path) -> Host:
@@ -254,26 +231,26 @@ def render_config(
             continue
         lines.append(f"  {role}:")
         lines.append(f"    profiles: {_flow_list(cleaned[role])}")
-        for key, value in ROLE_SPECS[role].items():
-            if isinstance(value, Mapping):
-                lines.append(f"    {key}:")
-                for name, items in value.items():
-                    lines.append(f"      {name}: {_flow_list(items)}")
-            else:
-                lines.append(f"    {key}: {_yaml_scalar(value)}")
+        lines.extend(_role_settings_lines(role))
     lines.append(f"operator_profiles: {_flow_list(normalized_operators)}")
     lines.append("unmapped_profile_policy: deny")
     return "\n".join(lines) + "\n"
 
 
-def _yaml_scalar(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return json.dumps(value)
-    if isinstance(value, (list, tuple)):
-        return _flow_list([str(item) for item in value])
-    raise SetupError(f"cannot render YAML scalar {value!r}")
+def _role_settings_lines(role: str) -> list[str]:
+    """Per-role settings come from the scaffold fragment so both stay one source."""
+    fragment = scaffold.render_fragment(role).splitlines()
+    if "roles:" not in fragment:  # pragma: no cover - template invariant
+        raise SetupError(f"scaffold fragment for {role!r} has no roles mapping")
+    start = fragment.index("roles:") + 1
+    return [line for line in fragment[start:] if line.startswith("    ") and not line.lstrip().startswith("profiles:")]
+
+
+def _yaml_scalar_item(text: str) -> str:
+    item = text.strip()
+    if len(item) >= 2 and item[0] == item[-1] and item[0] in "\"'":
+        item = item[1:-1]
+    return item
 
 
 def _parse_flow_list(value: str) -> tuple[str, ...]:
@@ -283,25 +260,32 @@ def _parse_flow_list(value: str) -> tuple[str, ...]:
     inner = text[1:-1].strip()
     if not inner:
         return ()
-    items: list[str] = []
-    for part in inner.split(","):
-        item = part.strip()
-        if len(item) >= 2 and item[0] == item[-1] and item[0] in "\"'":
-            item = item[1:-1]
-        items.append(item)
-    return tuple(items)
+    return tuple(_yaml_scalar_item(part) for part in inner.split(","))
 
 
 def read_config_mappings(text: str) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
     roles: dict[str, list[str]] = {}
-    operators: tuple[str, ...] | None = None
+    operator_items: list[str] = []
     in_roles = False
     current: str | None = None
+    block: tuple[str, str | None] | None = None
+    block_indent = 0
     for raw in text.splitlines():
         line = raw.rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None and indent > block_indent and (stripped.startswith("- ") or stripped == "-"):
+            item = _yaml_scalar_item(stripped[1:])
+            if item:
+                kind, role = block
+                if kind == "operators":
+                    operator_items.append(item)
+                else:
+                    roles[role].append(item)
+            continue
+        block = None
         if not line.startswith(" "):
             in_roles = False
             current = None
@@ -310,21 +294,32 @@ def read_config_mappings(text: str) -> tuple[dict[str, tuple[str, ...]], tuple[s
                     raise SetupError("cannot read inline roles mapping in role-guard.yaml")
                 in_roles = True
             elif stripped.startswith("operator_profiles:"):
-                operators = _parse_flow_list(stripped.split(":", 1)[1])
+                rest = stripped.split(":", 1)[1].strip()
+                if rest:
+                    operator_items = list(_parse_flow_list(rest))
+                else:
+                    operator_items = []
+                    block = ("operators", None)
+                    block_indent = indent
             continue
         if not in_roles:
             continue
-        indent = len(line) - len(line.lstrip(" "))
         if indent == 2 and stripped.endswith(":"):
             name = stripped[:-1].strip()
             current = name if PROFILE_NAME.match(name) else None
             if current is not None:
                 roles[current] = []
         elif indent == 4 and current is not None and stripped.startswith("profiles:"):
-            roles[current] = list(_parse_flow_list(stripped.split(":", 1)[1]))
+            rest = stripped.split(":", 1)[1].strip()
+            if rest:
+                roles[current] = list(_parse_flow_list(rest))
+            else:
+                roles[current] = []
+                block = ("profiles", current)
+                block_indent = indent
     if not any(roles.values()):
         raise SetupError("no roles.<role>.profiles mappings found in role-guard.yaml")
-    cleaned, normalized_operators = _normalize_mapping(roles, operators or ())
+    cleaned, normalized_operators = _normalize_mapping(roles, tuple(operator_items))
     return cleaned, normalized_operators
 
 

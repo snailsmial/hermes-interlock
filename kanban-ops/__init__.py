@@ -55,10 +55,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.hermes_root).expanduser() if str(args.hermes_root).strip() else paths.hermes_root()
     project = Path(args.project).expanduser()
     try:
+        # Validate flags before probing the machine so usage errors never depend on host state.
+        scaffold.validate_roles(roles)
+        flag_mappings, flag_operators = host_setup.parse_mappings(args.map, args.operator)
         host = host_setup.detect_host(root)
         if args.check:
-            mappings, operators = host_setup.parse_mappings(args.map, args.operator)
-            checks = host_setup.check_items(host, mappings, operators)
+            checks = host_setup.check_items(host, flag_mappings, flag_operators)
             print(host_setup.render_checks(checks), flush=True)
             return 0 if all(check.ready or not check.blocking for check in checks) else 1
         blocking = [check for check in host_setup.preflight_checks(host) if check.blocking and not check.ready]

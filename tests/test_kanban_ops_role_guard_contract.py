@@ -64,6 +64,7 @@ def test_generated_config_loads_without_config_errors_and_resolves_mapped_profil
         assert role.name == role_name
         decision = pol.evaluate("read_file", {"path": str(workspace / "notes.md")}, profile)
         assert decision.code != "UNMAPPED_PROFILE", (profile, decision)
+    assert data["operator_profiles"] == ["default"]
     assert pol.is_operator("default")
     assert pol.role_of("default") is None
     assert pol.evaluate("read_file", {"path": str(workspace / "notes.md")}, "default").allowed
@@ -78,3 +79,6 @@ def test_generated_config_omits_roles_without_mapped_profiles_and_stays_loadable
     assert pol.role_of("shop").name == "builder"
     assert pol.evaluate("read_file", {"path": str(workspace / "notes.md")}, "shop").allowed
     assert pol.evaluate("read_file", {"path": str(workspace / "notes.md")}, "unmapped").code == "UNMAPPED_PROFILE"
+    # The root session resolves to "default"; without --operator default it stays unmapped.
+    assert pol.is_operator("default") is False
+    assert pol.evaluate("read_file", {"path": str(workspace / "notes.md")}, "default").code == "UNMAPPED_PROFILE"
