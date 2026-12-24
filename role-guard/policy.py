@@ -639,7 +639,12 @@ _PATH: Any = ntpath if os.name == "nt" else posixpath
 
 def _norm(path: str) -> str:
     if _PATH is ntpath:
-        return _PATH.normpath(path).replace("\\", "/")
+        canonical = _PATH.normpath(path).replace("\\", "/")
+        if canonical.startswith("//?/UNC/"):
+            return "//" + canonical[len("//?/UNC/") :]
+        if canonical.startswith(("//?/", "//./")):
+            return canonical[4:]
+        return canonical
     return _PATH.normpath(path.replace("\\", "/"))
 
 
@@ -721,7 +726,7 @@ class Policy:
             workdir = self._read_path(raw_workdir.strip())
         else:
             workdir = _norm(_PATH.abspath(os.getcwd()))
-        for tokens in sh.commands(command):
+        for tokens in sh.commands(command, windows=_PATH is ntpath):
             index = 0
             while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
                 index += 1

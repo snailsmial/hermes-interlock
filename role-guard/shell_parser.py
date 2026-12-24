@@ -101,6 +101,20 @@ def argv(segment: str) -> list[str]:
         return segment.split()
 
 
+def _literal_argv(segment: str) -> list[str]:
+    """Tokenize one simple command with backslashes kept as path separators."""
+    try:
+        tokens = shlex.split(segment, comments=False, posix=False)
+    except ValueError:
+        tokens = segment.split()
+    result: list[str] = []
+    for token in tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+            token = token[1:-1]
+        result.append(token)
+    return result
+
+
 def _read_target(text: str, start: int) -> tuple[str, int]:
     quote = ""
     buf: list[str] = []
@@ -257,6 +271,7 @@ def env_mutations(segment: str) -> list[str]:
     return names
 
 
-def commands(text: str) -> list[list[str]]:
+def commands(text: str, *, windows: bool = False) -> list[list[str]]:
     """Every simple command in a command line, as argv lists."""
-    return [tokens for tokens in (argv(seg) for seg in segments(text)) if tokens]
+    splitter = _literal_argv if windows else argv
+    return [tokens for tokens in (splitter(seg) for seg in segments(text)) if tokens]
