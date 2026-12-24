@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from batch_integrate import config, receipt_store
 from batch_integrate.errors import ContractError
-from support import canonical, make_key, write_receipt
+from support import canonical, loosen_key, make_key, write_receipt
 
 
 def test_a_signed_v2_receipt_verifies_and_carries_the_commit_and_preset(tmp_path: Path) -> None:
@@ -92,7 +92,7 @@ def test_without_a_key_nothing_is_verified(tmp_path: Path) -> None:
 def test_a_key_must_be_a_private_regular_file(tmp_path: Path) -> None:
     key_path = tmp_path / "receipt.key"
     make_key(key_path)
-    key_path.chmod(0o644)
+    loosen_key(key_path)
     with pytest.raises(ContractError) as loose:
         receipt_store.validate_key(key_path)
     assert loose.value.code == "RECEIPT_KEY_UNAVAILABLE"
@@ -107,6 +107,35 @@ def test_a_key_must_be_a_private_regular_file(tmp_path: Path) -> None:
     with pytest.raises(ContractError) as tiny:
         receipt_store.validate_key(short)
     assert tiny.value.code == "RECEIPT_KEY_UNAVAILABLE"
+
+
+def test_validate_key_uses_the_platform_permission_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from batch_integrate import _platform
+
+    key_path = tmp_path / "receipt.key"
+    key = make_key(key_path)
+    key_path.chmod(0o666)
+
+    class Windowsish:
+        key_permission_detail = "key ACL must be private to the current user or cannot be verified"
+
+        def key_permissions_ok(self, path: Path) -> bool:
+            return True
+
+    monkeypatch.setattr(_platform, "current", lambda: Windowsish())
+    assert receipt_store.validate_key(key_path) == key
+
+    class Unverifiable:
+        key_permission_detail = "key ACL cannot be verified"
+
+        def key_permissions_ok(self, path: Path) -> bool:
+            return False
+
+    monkeypatch.setattr(_platform, "current", lambda: Unverifiable())
+    with pytest.raises(ContractError) as exc:
+        receipt_store.validate_key(key_path)
+    assert exc.value.code == "RECEIPT_KEY_UNAVAILABLE"
+    assert "cannot be verified" in str(exc.value)
 
 
 def test_evidence_directories_cover_env_profiles_and_the_gate_state(tmp_path: Path) -> None:

@@ -22,7 +22,43 @@ removes nothing, moves nothing, and writes no receipt.
 | `approve-merge` | human-only TTY merge attestation over a review-run receipt |
 | `harvest-check` | check that the operator-approved merge is inside the target ref |
 | `reclaim` | retire a finished worktree without discarding unmerged or ignored state |
-| `allowlist` | **not implemented** — registered, raises `NOT_IMPLEMENTED`, exit 2 |
+| `allowlist` | diff the reviewer gate subcommands against a role's `allowed_runners` (read-only) |
+
+## Reviewer allowlist: `allowlist`
+
+```bash
+hermes gate allowlist --print [--runner hermes-gate]
+hermes gate allowlist --check [--board <slug>] [--profile reviewer] [--runner hermes-gate]
+```
+
+The command is read-only across `<hermes_root>/role-guard.yaml`: the YAML is
+parsed as data (`role-guard` is never imported) and the file is never written.
+It requires the canonical `roles` mapping (role -> `{profiles: [...],
+allowed_runners: {binary: [subcommand, ...]}}`); a missing, malformed or
+unsupported config fails closed with `CONFIG_INVALID` (exit 2).
+
+- `--print` prints one sorted YAML line ready to paste under `allowed_runners`,
+  e.g. `hermes-gate: [collect, review-run, verify]`, and does not read
+  `role-guard.yaml`.
+- `--check` resolves `--profile` (default `reviewer`) to the role whose
+  `profiles` list names it, reads that role's `allowed_runners[--runner]`
+  (default `hermes-gate`) and compares it with the gate subcommands a
+  read-only reviewer needs: `collect`, `review-run`, `verify`.
+- Output is a `role <role> profile <profile> runner <runner>` header, sorted
+  `missing: ...` / `extra: ...` lines when there is drift, and either `match`
+  or `drift`. A wildcard `*` is drift (it grants every subcommand, including
+  operator-only ones) and is reported as `extra: *` with a wildcard note.
+- Operator-only commands (`operator_only_commands` in the YAML, default
+  `["approve-merge"]`) listed under any runner for that role are refused with
+  `ALLOWLIST_OPERATOR_ONLY` (exit 2).
+- Exit codes: `0` exact match (or `--print`), `1` drift (missing and/or extra
+  entries, wildcard, or the runner has no entry), `2` missing/invalid config
+  (`CONFIG_INVALID`), an unmapped or operator profile (`UNMAPPED_PROFILE`), or
+  an operator-only command in the allowlist (`ALLOWLIST_OPERATOR_ONLY`).
+- `--board` is accepted for CLI symmetry but unused: the allowlist is
+  host-shared, not per-board.
+- `verify --functional-only` was an undocumented stub and has been removed, so
+  no `gate` subcommand raises a not-implemented placeholder.
 
 ## Merge attestation & harvest: `approve-merge`, `harvest-check`
 
