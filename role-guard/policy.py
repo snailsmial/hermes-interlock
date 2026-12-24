@@ -22,7 +22,9 @@ block on every call instead of a half-understood policy.
 from __future__ import annotations
 
 import fnmatch
+import ntpath
 import os
+import posixpath
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -631,15 +633,22 @@ _INPUT_KEYS = frozenset(
 )
 
 
+# platform: tests inject ntpath/posixpath to exercise Windows path rules on any OS
+_PATH: Any = ntpath if os.name == "nt" else posixpath
+
+
 def _norm(path: str) -> str:
-    return os.path.normpath(path.replace("\\", "/"))
+    if _PATH is ntpath:
+        return _PATH.normpath(path).replace("\\", "/")
+    return _PATH.normpath(path.replace("\\", "/"))
 
 
 def _under(path: str, root: str) -> bool:
     if not root:
         return False
+    canonical_root = _norm(root)
     try:
-        return os.path.commonpath([_norm(path), _norm(root)]) == _norm(root)
+        return _norm(_PATH.commonpath([canonical_root, _norm(path)])) == canonical_root
     except ValueError:
         return False
 
@@ -684,11 +693,12 @@ class Policy:
         guard silently disappears, which is the exact opposite of failing closed.
         """
         root = re.escape(_norm(str(self.root)))
+        flags = re.IGNORECASE if _PATH is ntpath else 0
         compiled: list[re.Pattern[str]] = []
         for pattern in patterns:
             expanded = str(pattern).replace(HERMES_ROOT_TOKEN, root)
             try:
-                compiled.append(re.compile(expanded))
+                compiled.append(re.compile(expanded, flags))
             except re.error as exc:
                 self._record_error(
                     ConfigError(
@@ -746,7 +756,7 @@ class Policy:
 
     def pattern_hit(self, path: str, kind: str = "code") -> str:
         """Pattern match only (``always`` / ``worker`` / ``code``), ignoring scratch exemptions."""
-        return self._match(self._patterns(kind), path)
+        return self._match(self._patterns(kind), _norm(path))
 
     def _match(self, patterns: Iterable[re.Pattern[str]], path: str) -> str:
         for pattern in patterns:
@@ -768,13 +778,13 @@ class Policy:
                 value = args.get(key)
                 if isinstance(value, str) and value:
                     paths.append(value)
-            return [_norm(os.path.abspath(p)) for p in paths]
+            return [_norm(_PATH.abspath(p)) for p in paths]
         command = args.get("command")
         if tool_name == "terminal" and isinstance(command, str):
             workdir = args.get("workdir") or os.getcwd()
             for target in sh.write_targets(command):
-                paths.append(target if os.path.isabs(target) else os.path.join(str(workdir), target))
-        return [_norm(os.path.abspath(p)) for p in paths]
+                paths.append(target if _PATH.isabs(target) else _PATH.join(str(workdir), target))
+        return [_norm(_PATH.abspath(p)) for p in paths]
 
     def _effective(self, role: Role, profile: str) -> tuple[str, bool]:
         """Apply a profile's (tightening-only) override on top of its role."""
@@ -832,7 +842,7 @@ class Policy:
         if tool_name in READ_TOOLS:
             for key in ("path", "file_path"):
                 value = args.get(key)
-                if isinstance(value, str) and self._match(self._read, value):
+                if isinstance(value, str) and self._match(self._read, _norm(value)):
                     return _deny("READ_BLOCKED", f"{value} matches protected_read_patterns.")
 
         if tool_name == "kanban_create":
