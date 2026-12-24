@@ -923,6 +923,19 @@ def _windows_acl_restrict(path: Path) -> None:
         )
         if error != 0:
             raise OSError(error, f"SetNamedSecurityInfoW failed ({error})")
+        # security: elevated tokens create files owned by Administrators, so
+        # claim ownership after the DACL grants the current user full control.
+        error = advapi32.SetNamedSecurityInfoW(
+            str(path),
+            1,
+            0x00000001,
+            ctypes.c_void_p(current_sid),
+            None,
+            None,
+            None,
+        )
+        if error != 0:
+            raise OSError(error, f"SetNamedSecurityInfoW owner failed ({error})")
     finally:
         del sid_buffer
 

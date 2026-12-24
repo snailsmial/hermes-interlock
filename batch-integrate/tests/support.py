@@ -87,14 +87,28 @@ def write_board(
     return path
 
 
+def _restrict_windows_key(path: Path) -> None:
+    user = os.environ.get("USERNAME", "")
+    if not user:
+        raise RuntimeError("USERNAME is required to create a private test key on Windows")
+    domain = os.environ.get("USERDOMAIN", "")
+    principal = f"{domain}\\{user}" if domain else user
+    subprocess.run(["icacls", str(path), "/grant:r", f"{principal}:(F)"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(path), "/inheritance:r"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(path), "/setowner", principal], check=True, capture_output=True)
+
+
 def make_key(path: Path) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, key)
     finally:
         os.close(fd)
+    if IS_WINDOWS:
+        _restrict_windows_key(path)
     return key
 
 

@@ -19,7 +19,7 @@
       "description": "Absolute path of the primary checkout; reported as main.path.",
       "type": "string",
       "minLength": 1,
-      "pattern": "^/"
+      "pattern": "^(?:/|[A-Za-z]:[\\\\/]|[\\\\/]{2})"
     },
     "base_ref": {
       "type": "string",
