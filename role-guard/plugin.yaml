@@ -107,7 +107,15 @@ config_schema:
   protected_read_patterns:
     type: list
     default: []
-    description: "Extra read-blocking patterns (defense-in-depth only; always includes the configured evidence key path)."
+    description: >-
+      Extra read-blocking regexes; this list only extends the key protection. The guard
+      always protects `<hermes_root>/worktree-gate/receipt.key` plus the key paths
+      resolved from `HERMES_GATE_STATE_DIR`, `HERMES_GATE_EVIDENCE_KEY_FILE`,
+      `HERMES_REVIEW_EVIDENCE_KEY_FILE` and `state_dir` / `evidence_key_file` in
+      `<hermes_root>/worktree-gate.yaml` (read as data, not imported). File-tool reads
+      are normalised before matching, obvious shell reads naming the key path are denied
+      best effort, and `[]` cannot disable the key protection. Defense-in-depth, not
+      authentication.
   protected_db_patterns:
     type: list
     default: ["(?:kanban|state)\\.db\\b", "HERMES_KANBAN_DB"]

@@ -60,7 +60,7 @@ traceable to a line in one of those two documents; nothing here was invented.
 - [ ] **OPS-01**: `board_stats` prints a board snapshot through SQLite opened `mode=ro` with `PRAGMA query_only=ON`
 - [ ] **OPS-02**: `observer` detects stalled or symptomatic cards read-only, dedupes repeat reports, and ships no repair path
 - [ ] **OPS-03**: `scaffold` generates generic orchestrator/builder/reviewer/scout `SOUL.md` and config fragments that contain no project-specific content
-- [ ] **OPS-04**: `hermes flow init` writes only allowed files — role `SOUL.md`, config fragments, skills, and `AGENTS.md` when absent — and never `plugins/`, an existing `AGENTS.md`, or `config.yaml` (proposal P4)
+- [ ] **OPS-04**: `hermes flow init` writes only allowed files — role `SOUL.md`, config fragments, `role-guard.yaml`, skills, and `AGENTS.md` when absent — and never `plugins/`, an existing `AGENTS.md`, or `config.yaml` (proposal P4)
 - [ ] **OPS-05**: Bundled skills register through `ctx.register_skill()` and stay procedures, not policy
 - [ ] **OPS-06**: A bounded verification contract section (≤4,000 chars) registers through `ctx.register_system_prompt_section()` and encodes no per-task state (proposal P5)
 

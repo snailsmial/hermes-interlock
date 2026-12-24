@@ -182,6 +182,81 @@ def test_open_pr_calls_gh_only_with_the_explicit_flag(
     assert calls[0].base_ref == "refs/heads/main"
 
 
+def test_run_distinguishes_a_missing_shell_from_a_failed_preset(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from batch_integrate import _platform
+    from batch_integrate.errors import ContractError
+
+    repo, board = _repo_with_cards(tmp_path)
+    real_current = _platform.current
+
+    class MissingShell:
+        def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
+            raise ContractError("POSIX_SHELL_MISSING", "no POSIX shell found")
+
+    monkeypatch.setattr(_platform, "current", lambda: MissingShell())
+    missing_code = cli.dispatch(parse(["run", "--manifest", str(board), "--branch", "card/a", "--preset", "verify"]))
+    missing = capsys.readouterr()
+    assert missing_code == 2
+    assert "POSIX_SHELL_MISSING" in missing.err
+    assert "preset verify" not in missing.out
+
+    failing_board = write_board(
+        tmp_path / "failing-home",
+        repo,
+        presets={"verify": {"command": "exit 7"}},
+    )
+    monkeypatch.setattr(_platform, "current", real_current)
+    failed_code = cli.dispatch(
+        parse(["run", "--manifest", str(failing_board), "--branch", "card/a", "--preset", "verify"])
+    )
+    failed = capsys.readouterr()
+    assert failed_code == 1
+    assert "preset verify exit 7" in failed.out
+    assert "POSIX_SHELL_MISSING" not in failed.err
+
+
+def test_pr_metadata_accepts_a_receipt_key_checked_by_a_private_windows_acl(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from batch_integrate import _platform
+
+    repo, board = _repo_with_cards(tmp_path)
+    head = git(repo, "rev-parse", "card/a").stdout.strip()
+    key_path = tmp_path / "receipt.key"
+    key = make_key(key_path)
+    key_path.chmod(0o666)
+    evidence = tmp_path / "evidence"
+    write_receipt(evidence, key, commit=head, preset="verify")
+    monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key_path))
+    monkeypatch.setattr(_platform, "current", lambda: _platform.WindowsPlatform())
+    monkeypatch.setattr(_platform, "_windows_acl_is_private", lambda path: True)
+
+    code = cli.dispatch(
+        parse(
+            [
+                "pr-metadata",
+                "--manifest",
+                str(board),
+                "--head",
+                head,
+                "--branch",
+                "card/a",
+                "--evidence-dir",
+                str(evidence),
+                "--json",
+            ]
+        )
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["fallback"] is False
+    assert payload["presets"] == ["verify"]
+    assert payload["commit"] == head
+
+
 def test_pr_check_reports_every_violation_with_exit_one(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo, board = _repo_with_cards(tmp_path)
     head = git(repo, "rev-parse", "card/a").stdout.strip()

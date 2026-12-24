@@ -10,7 +10,6 @@ carries commits beyond the base ref.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import shutil
 import subprocess
@@ -18,6 +17,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _platform
 from .errors import ContractError
 from .manifest import TASK_ID
 
@@ -129,13 +129,14 @@ def _task_lock(layout: Layout, task: str) -> Iterator[None]:
     """Serialise prepare/heal for one task so a loser never cleans up the winner's worktree."""
     directory = layout.lock_dir or (_common_git_dir(layout.repo_root) / "interlock-locks")
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / f"task-{task}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    path = directory / f"task-{task}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _platform.lock_exclusive(fd, timeout=None, path=path, what=f"worktree task {task}")
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _platform.unlock(fd)
         finally:
             os.close(fd)
 
