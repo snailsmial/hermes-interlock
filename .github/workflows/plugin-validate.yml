@@ -27,21 +27,63 @@ concurrency:
 
 env:
   HERMES_AGENT_TAG: v0.23.6
-  # platform: Windows defaults to the ANSI code page; plugin manifests are UTF-8.
-  PYTHONUTF8: "1"
 
 # Read-only token: the validator only reads the repo and installs packages.
 permissions:
   contents: read
 
 jobs:
+  # Branch-protection required checks are `validate (<subdir>)`. Do not add a
+  # matrix dimension here: it would rename those contexts and every PR into
+  # dev/main would wait forever on missing required checks. Windows lives in
+  # its own job below.
   validate:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         subdir: [role-guard, worktree-gate, batch-integrate, kanban-ops]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to full commit SHAs: the repo requires SHA pinning. setup-uv is
+      # third-party, so its ref is also listed in the repo's allowed-actions
+      # pattern list.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Clone hermes-agent at the tagged release
+        run: git clone --depth 1 --branch "$HERMES_AGENT_TAG" https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+
+      - name: Sync its locked environment
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv sync --frozen --no-dev
+
+      - name: Validate ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: >
+          uv run --no-dev hermes plugins validate --install-deps
+          "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+
+      - name: Doctor ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv run --no-dev hermes plugins doctor "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+
+  # Separate job so the ubuntu `validate (<subdir>)` required-check contexts
+  # above keep their exact names. Runs on the default pwsh shell, so every path
+  # uses runner expressions instead of POSIX `$VAR` expansion.
+  validate-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        subdir: [role-guard, worktree-gate, batch-integrate, kanban-ops]
+    runs-on: windows-latest
+    env:
+      # platform: Windows defaults to the ANSI code page; plugin manifests are UTF-8.
+      PYTHONUTF8: "1"
     steps:
       # Pinned to full commit SHAs: the repo requires SHA pinning. setup-uv is
       # third-party, so its ref is also listed in the repo's allowed-actions
