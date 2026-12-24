@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import board_stats, observer, scaffold
+    from . import board_stats, host_setup, observer, paths, scaffold
 except ImportError:  # pragma: no cover
     import board_stats
+    import host_setup
     import observer
+    import paths
     import scaffold
 
 COMMANDS = ("stats", "observe", "init")
@@ -25,7 +27,8 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 SKILLS_DIR = PLUGIN_DIR / "skills"
 SKILLS = (
     ("observe-board", "Read a Kanban board read-only and report stalled cards once per transition."),
-    ("scaffold-profiles", "Scaffold role SOUL files and a plan-first project contract without overwriting."),
+    ("scaffold-profiles", "Preview and apply role contracts and a plan-first project contract without overwriting."),
+    ("setup-host", "Guide a host operator through role mapping, preview, apply, and printed activation steps."),
 )
 AUTO_REGISTER_SKILLS = "auto_register_skills"
 AUTO_REGISTER_CONTRACT = "auto_register_contract"
@@ -49,19 +52,36 @@ def _cmd_observe(args: argparse.Namespace) -> int:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     roles = [part for token in args.roles or [] for part in str(token).replace(",", " ").split()]
+    root = Path(args.hermes_root).expanduser() if str(args.hermes_root).strip() else paths.hermes_root()
+    project = Path(args.project).expanduser()
     try:
-        result = scaffold.scaffold(
-            args.hermes_root,
-            args.project,
-            roles=roles,
-            base_branch=args.base_branch,
-            verify_command=args.verify_command,
+        host = host_setup.detect_host(root)
+        if args.check:
+            mappings, operators = host_setup.parse_mappings(args.map, args.operator)
+            checks = host_setup.check_items(host, mappings, operators)
+            print(host_setup.render_checks(checks), flush=True)
+            return 0 if all(check.ready or not check.blocking for check in checks) else 1
+        blocking = [check for check in host_setup.preflight_checks(host) if check.blocking and not check.ready]
+        if blocking:
+            print(host_setup.render_host(host), flush=True)
+            for check in blocking:
+                print(f"hermes flow init: not ready: {check.name}: {check.reason}", file=sys.stderr, flush=True)
+            return 2
+        plan = host_setup.build_plan(
+            root,
+            project,
+            host,
+            roles,
+            args.map,
+            args.operator,
+            args.base_branch,
+            args.verify_command,
         )
-    except scaffold.ScaffoldError as exc:
+        print(host_setup.render_plan(plan, apply=bool(args.apply)), flush=True)
+        return 0
+    except (scaffold.ScaffoldError, host_setup.SetupError) as exc:
         print(f"hermes flow init: {exc}", file=sys.stderr, flush=True)
         return 2
-    print(scaffold.render(result), flush=True)
-    return 0
 
 
 def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -74,10 +94,18 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     observe.add_argument("--state", default=None, help="dedupe state file; defaults to the host state directory")
     observe.add_argument("--stall-seconds", type=int, default=observer.DEFAULT_STALL_SECONDS)
     observe.set_defaults(handler=_cmd_observe)
-    init = subs.add_parser("init", help="scaffold role SOUL files and a plan-first contract")
+    init = subs.add_parser("init", help="guided host setup: preview role contracts and role-guard.yaml")
     init.add_argument("--roles", nargs="*", default=[], help="roles to scaffold; defaults to all four")
-    init.add_argument("--hermes-root", default="", help="host root for .agents/<role>/SOUL.md")
+    init.add_argument("--hermes-root", default="", help="host root for .agents/<role>/SOUL.md and role-guard.yaml")
     init.add_argument("--project", default=".", help="project directory that receives the plan-first contract")
+    init.add_argument(
+        "--map", action="append", default=[], metavar="ROLE=PROFILE", help="map a profile to a role; repeatable"
+    )
+    init.add_argument(
+        "--operator", action="append", default=[], metavar="PROFILE", help="mark a profile as operator; repeatable"
+    )
+    init.add_argument("--apply", action="store_true", help="write the previewed files (never overwrites)")
+    init.add_argument("--check", action="store_true", help="report host readiness; exit 1 when not ready")
     init.add_argument("--base-branch", default="")
     init.add_argument("--verify-command", default="make check")
     init.set_defaults(handler=_cmd_init)
@@ -150,7 +178,8 @@ def register(ctx: Any) -> None:
             dispatch,
             description=(
                 "`hermes flow stats` and `hermes flow observe` are read-only; "
-                "`hermes flow init` scaffolds role SOUL files and a plan-first contract."
+                "`hermes flow init` previews role SOUL files, a plan-first contract, and a complete "
+                "role-guard.yaml, writes them only with `--apply`, and prints install/keygen/enable steps."
             ),
         )
     if _setting(ctx, AUTO_REGISTER_SKILLS):

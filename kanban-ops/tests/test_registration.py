@@ -43,7 +43,7 @@ def test_register_registers_flow_cli():
 def test_bundled_skills_are_registered_by_default():
     ctx = RecordingCtx()
     plugin.register(ctx)
-    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles"]
+    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles", "setup-host"]
     for skill in ctx.skills:
         assert skill["path"].is_file()
         assert skill["path"].name == "SKILL.md"
@@ -60,7 +60,7 @@ def test_skills_can_be_switched_off_while_the_cli_stays():
 def test_unreadable_config_keeps_the_skills_on():
     ctx = RecordingCtx(config_raises=True)
     plugin.register(ctx)
-    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles"]
+    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles", "setup-host"]
 
 
 def test_host_without_skill_surface_is_tolerated():
@@ -71,10 +71,10 @@ def test_host_without_skill_surface_is_tolerated():
 
 def test_register_skills_reports_what_it_registered():
     ctx = RecordingCtx()
-    assert plugin.register_skills(ctx) == ("observe-board", "scaffold-profiles")
+    assert plugin.register_skills(ctx) == ("observe-board", "scaffold-profiles", "setup-host")
 
 
-@pytest.mark.parametrize("name", ["observe-board", "scaffold-profiles"])
+@pytest.mark.parametrize("name", ["observe-board", "scaffold-profiles", "setup-host"])
 def test_skill_files_are_procedures_with_matching_frontmatter(name):
     path = plugin.SKILLS_DIR / name / "SKILL.md"
     text = path.read_text(encoding="utf-8")
@@ -89,6 +89,22 @@ def test_skill_registry_names_have_no_colon_and_are_unique():
     names = [name for name, _ in plugin.SKILLS]
     assert len(names) == len(set(names))
     assert all(":" not in name for name in names)
+
+
+def test_setup_host_skill_is_procedure_only_and_forbids_self_configuration():
+    text = (plugin.SKILLS_DIR / "setup-host" / "SKILL.md").read_text(encoding="utf-8")
+    for policy_token in (
+        "allow_push",
+        "unmapped_profile_policy",
+        "operator_profiles",
+        "CONFIG_INVALID",
+        "UNMAPPED_PROFILE",
+        "write_globs",
+    ):
+        assert policy_token not in text
+    assert "Never pass `--apply`" in text
+    assert "hermes plugins enable" in text and "--check" in text
+    assert "unmapped profile" in text.lower()
 
 
 def test_verification_contract_section_is_registered_and_bounded():
@@ -122,7 +138,7 @@ def test_contract_can_be_switched_off_while_skills_stay():
     ctx = RecordingCtx(settings={"auto_register_contract": False})
     plugin.register(ctx)
     assert ctx.sections == []
-    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles"]
+    assert [skill["name"] for skill in ctx.skills] == ["observe-board", "scaffold-profiles", "setup-host"]
 
 
 def test_host_without_prompt_section_surface_is_tolerated():
