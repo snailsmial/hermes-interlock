@@ -56,18 +56,16 @@ import hmac
 import json
 import os
 import secrets
-import select
 import stat
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import config, evidence, harvest, manifest, verify, worktrees
+from . import _platform, config, evidence, harvest, manifest, verify, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
@@ -82,7 +80,8 @@ SIGNAL_REVIEW_RUN = "review-run"
 #: preset can never collide with it.
 REVIEW_PRESET = "_review"
 
-ATTESTATION_TTY_PATH = "/dev/tty"
+#: POSIX attestation path; the Windows console pair is ``CONIN$``/``CONOUT$``.
+ATTESTATION_TTY_PATH = _platform.ATTESTATION_TTY_POSIX
 NONCE_BYTES = 4
 
 
@@ -150,45 +149,9 @@ def sign_with_signal(receipt: dict[str, Any], signal: str) -> dict[str, Any]:
     return receipt
 
 
-class AttestationTty:
-    """The operator's controlling terminal, opened so an agent's stdin cannot answer."""
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-
-    def write(self, text: str) -> None:
-        os.write(self._fd, text.encode("utf-8"))
-
-    def read_line(self, timeout: float) -> str:
-        ready, _, _ = select.select([self._fd], [], [], timeout)
-        if not ready:
-            raise ContractError("ATTESTATION_FAILED", f"no answer on {ATTESTATION_TTY_PATH} within {timeout:g}s")
-        return os.read(self._fd, 256).decode("utf-8", "replace").strip()
-
-    def close(self) -> None:
-        try:
-            os.close(self._fd)
-        except OSError:  # pragma: no cover - already closed
-            pass
-
-
-def open_attestation_tty() -> AttestationTty:
-    """Open ``/dev/tty``; a redirected or piped invocation is refused, not guessed at."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ContractError(
-            "TTY_REQUIRED",
-            "stdin/stdout are not a terminal, so no human can attest here; run approve-merge from an "
-            "interactive shell (an agent cannot approve a merge)",
-        )
-    try:
-        fd = os.open(ATTESTATION_TTY_PATH, os.O_RDWR | os.O_NOCTTY)
-    except OSError as exc:
-        raise ContractError("TTY_REQUIRED", f"{ATTESTATION_TTY_PATH}: {exc}") from exc
-    try:
-        termios.tcflush(fd, termios.TCIFLUSH)
-    except termios.error:  # pragma: no cover - non-tty fd in tests
-        pass
-    return AttestationTty(fd)
+def open_attestation_tty() -> Any:
+    """Open the operator's terminal; a redirected or piped invocation is refused, not guessed at."""
+    return _platform.open_attestation_tty()
 
 
 def resolve_task_head(layout: worktrees.Layout, task: str) -> tuple[str, str]:
@@ -241,8 +204,8 @@ def _stage_manifest(path: Path, payload: Mapping[str, Any]) -> Path:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            _platform.apply_staged_mode(handle.fileno(), tmp, mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -844,7 +807,7 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             "receipt": str(path),
             "keyid": evidence.keyid(key),
             "nonce_sha256": hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
-            "tty": ATTESTATION_TTY_PATH,
+            "tty": _platform.attestation_label(),
             "attested_at": round(time.time(), 3),
         }
     finally:
