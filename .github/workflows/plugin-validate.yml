@@ -27,6 +27,8 @@ concurrency:
 
 env:
   HERMES_AGENT_TAG: v0.23.6
+  # platform: Windows defaults to the ANSI code page; plugin manifests are UTF-8.
+  PYTHONUTF8: "1"
 
 # Read-only token: the validator only reads the repo and installs packages.
 permissions:
@@ -37,8 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         subdir: [role-guard, worktree-gate, batch-integrate, kanban-ops]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       # Pinned to full commit SHAs: the repo requires SHA pinning. setup-uv is
       # third-party, so its ref is also listed in the repo's allowed-actions
@@ -52,7 +55,7 @@ jobs:
           python-version: "3.13"
 
       - name: Clone hermes-agent at the tagged release
-        run: git clone --depth 1 --branch "$HERMES_AGENT_TAG" https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+        run: git clone --depth 1 --branch "${{ env.HERMES_AGENT_TAG }}" https://github.com/NousResearch/hermes-agent "${{ runner.temp }}/hermes-agent"
 
       - name: Sync its locked environment
         working-directory: ${{ runner.temp }}/hermes-agent
@@ -62,8 +65,8 @@ jobs:
         working-directory: ${{ runner.temp }}/hermes-agent
         run: >
           uv run --no-dev hermes plugins validate --install-deps
-          "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+          "${{ github.workspace }}/${{ matrix.subdir }}"
 
       - name: Doctor ${{ matrix.subdir }}
         working-directory: ${{ runner.temp }}/hermes-agent
-        run: uv run --no-dev hermes plugins doctor "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+        run: uv run --no-dev hermes plugins doctor "${{ github.workspace }}/${{ matrix.subdir }}"
