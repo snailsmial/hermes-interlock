@@ -144,6 +144,24 @@ def test_windows_shell_key_read_spellings_are_blocked(windows_paths, style, temp
     assert pol.evaluate("terminal", {"command": template.format(key=key)}, "builder").code == "READ_BLOCKED"
 
 
+WINDOWS_QUOTED_SHELL_KEY_READS = (
+    'cat "$HERMES_HOME"/worktree-gate/receipt.key',
+    r'cat "$HERMES_HOME"\worktree-gate\receipt.key',
+    r'cat "C:\Users\agent\.hermes"\worktree-gate\receipt.key',
+    "cat 'C:/Users/agent/.hermes/worktree-gate/'receipt.key",
+    'cat C:/Users/agent/.hermes/worktree-gate/receipt.ke"y"',
+    r"cat C:/Users/agent/.hermes/worktree-gate/receipt\.key",
+)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+@pytest.mark.parametrize("command", WINDOWS_QUOTED_SHELL_KEY_READS)
+def test_windows_quoted_shell_key_reads_are_blocked(windows_paths, profile, command):
+    pol = _policy(WINDOWS_ROOT)
+    decision = pol.evaluate("terminal", {"command": command}, profile)
+    assert decision.code == "READ_BLOCKED", (profile, command)
+
+
 def test_windows_relocated_keys_are_blocked(windows_paths):
     pol = _policy(WINDOWS_ROOT, env={"HERMES_GATE_STATE_DIR": r"D:\gate-state"})
     assert pol.evaluate("terminal", {"command": r"cat D:\gate-state\receipt.key"}, "builder").code == "READ_BLOCKED"

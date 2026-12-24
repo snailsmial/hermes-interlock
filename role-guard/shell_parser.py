@@ -102,17 +102,43 @@ def argv(segment: str) -> list[str]:
 
 
 def _literal_argv(segment: str) -> list[str]:
-    """Tokenize one simple command with backslashes kept as path separators."""
-    try:
-        tokens = shlex.split(segment, comments=False, posix=False)
-    except ValueError:
-        tokens = segment.split()
-    result: list[str] = []
-    for token in tokens:
-        if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
-            token = token[1:-1]
-        result.append(token)
-    return result
+    """Tokenize one simple command with backslashes kept as path separators.
+
+    Quote characters anywhere in a word are dropped and adjacent text is
+    concatenated (CommandLineToArgvW-style) so mixed quoting such as
+    ``"C:\\Users\\agent"\\.hermes`` stays one token. Unquoted redirect operators
+    split into their own token.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    for ch in segment:
+        if ch in "\"'":
+            if quote == ch:
+                quote = ""
+            elif not quote:
+                quote = ch
+            else:
+                buf.append(ch)
+            continue
+        if quote:
+            buf.append(ch)
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            continue
+        if ch in "<>":
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            tokens.append(ch)
+            continue
+        buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def _read_target(text: str, start: int) -> tuple[str, int]:
@@ -272,6 +298,13 @@ def env_mutations(segment: str) -> list[str]:
 
 
 def commands(text: str, *, windows: bool = False) -> list[list[str]]:
-    """Every simple command in a command line, as argv lists."""
-    splitter = _literal_argv if windows else argv
-    return [tokens for tokens in (splitter(seg) for seg in segments(text)) if tokens]
+    """Every simple command in a command line, as argv lists.
+
+    With ``windows`` each segment is tokenized both the POSIX (Git Bash) way and
+    the literal backslash-preserving way; checking both only tightens policy.
+    """
+    result: list[list[str]] = []
+    for seg in segments(text):
+        variants = (argv(seg), _literal_argv(seg)) if windows else (argv(seg),)
+        result.extend(tokens for tokens in variants if tokens)
+    return result
