@@ -8,6 +8,7 @@ own overridable helpers. Native Windows CI covers the real syscalls.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import support
 from batch_integrate import _platform, receipt_store, runner
 from batch_integrate.errors import ContractError
 
@@ -289,6 +291,32 @@ def test_timed_out_preset_kills_its_process_group_on_posix(monkeypatch: pytest.M
             break
         time.sleep(0.02)
     assert alive is False
+
+
+def test_loosen_key_widens_the_acl_on_windows_and_the_mode_on_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    key_path = tmp_path / "receipt.key"
+    key_path.write_bytes(b"k" * 32)
+    key_path.chmod(0o600)
+
+    recorded: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(support, "IS_WINDOWS", True)
+    monkeypatch.setattr(support.subprocess, "run", fake_run)
+    support.loosen_key(key_path)
+    assert recorded == [["icacls", str(key_path), "/grant", "*S-1-1-0:(R)"]]
+    # Windows' chmod only toggles the read-only bit, so it is not what loosens the key.
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+    monkeypatch.setattr(support, "IS_WINDOWS", False)
+    support.loosen_key(key_path)
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o644
+    assert len(recorded) == 1
 
 
 def test_runner_module_exposes_the_platform_seam() -> None:

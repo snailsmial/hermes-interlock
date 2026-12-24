@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from batch_integrate import config, receipt_store
 from batch_integrate.errors import ContractError
-from support import canonical, make_key, write_receipt
+from support import canonical, loosen_key, make_key, write_receipt
 
 
 def test_a_signed_v2_receipt_verifies_and_carries_the_commit_and_preset(tmp_path: Path) -> None:
@@ -92,7 +92,7 @@ def test_without_a_key_nothing_is_verified(tmp_path: Path) -> None:
 def test_a_key_must_be_a_private_regular_file(tmp_path: Path) -> None:
     key_path = tmp_path / "receipt.key"
     make_key(key_path)
-    key_path.chmod(0o644)
+    loosen_key(key_path)
     with pytest.raises(ContractError) as loose:
         receipt_store.validate_key(key_path)
     assert loose.value.code == "RECEIPT_KEY_UNAVAILABLE"
