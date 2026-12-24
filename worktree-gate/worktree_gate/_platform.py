@@ -204,6 +204,9 @@ class PosixPlatform:
         except OSError as exc:
             raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"{path}: {exc}") from exc
 
+    def apply_staged_mode(self, fd: int, path: Path, mode: int) -> None:
+        os.fchmod(fd, mode)
+
     def open_attestation_tty(self) -> _PosixAttestationTty:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ContractError("TTY_REQUIRED", _TTY_REFUSAL_DETAIL)
@@ -613,6 +616,15 @@ class WindowsPlatform:
         except Exception as exc:  # noqa: BLE001 - any ACL failure fails closed
             raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"{path}: cannot set a private ACL ({exc})") from exc
 
+    def apply_staged_mode(self, fd: int, path: Path, mode: int) -> None:
+        # Windows only has os.fchmod from CPython 3.13, so apply the mode to the
+        # staged path (Windows honours only the read-only attribute) and never
+        # let a raw OSError escape as a traceback.
+        try:
+            os.chmod(path, mode)
+        except OSError as exc:
+            raise ContractError("MANIFEST_WRITE_FAILED", f"{path}: cannot set mode {mode:o}: {exc}") from exc
+
     def open_attestation_tty(self) -> _WindowsAttestationTty:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ContractError("TTY_REQUIRED", _TTY_REFUSAL_DETAIL)
@@ -958,6 +970,10 @@ def key_permission_detail() -> str:
 
 def restrict_key(path: Path) -> None:
     current().restrict_key(path)
+
+
+def apply_staged_mode(fd: int, path: Path, mode: int) -> None:
+    current().apply_staged_mode(fd, path, mode)
 
 
 def open_attestation_tty() -> Any:

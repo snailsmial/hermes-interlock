@@ -9,6 +9,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "MANIFEST_INVALID": "orchestration.json failed schema validation.",
     "MANIFEST_UNSUPPORTED_VERSION": "schema_version is not supported by this build.",
     "MANIFEST_UNKNOWN_KEY": "The manifest or overlay contains a key this build does not understand.",
+    "MANIFEST_WRITE_FAILED": "Could not stage or replace orchestration.json atomically.",
     "PRESET_UNKNOWN": "Preset name is not declared by the board manifest.",
     "PRESET_CONFLICT": "Preset name exists in both the host manifest and the repo overlay.",
     "OVERLAY_FORBIDDEN": "Repo overlay may only set command, workdir and timeout_seconds.",

@@ -204,8 +204,8 @@ def _stage_manifest(path: Path, payload: Mapping[str, Any]) -> Path:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            _platform.apply_staged_mode(handle.fileno(), tmp, mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())

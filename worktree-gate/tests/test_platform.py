@@ -9,7 +9,9 @@ the real syscalls.
 from __future__ import annotations
 
 import errno
+import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -447,3 +449,67 @@ def test_posix_defaults_are_unchanged() -> None:
     assert backend.resolve_shell() == "/bin/sh"
     assert backend.attestation_label == "/dev/tty"
     assert backend.is_windows is False
+
+
+def test_migrating_presets_does_not_need_os_fchmod_on_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """CPython only ships ``os.fchmod`` on Windows from 3.13; 3.11/3.12 must still migrate."""
+    monkeypatch.setattr(_platform, "current", lambda: _platform.WindowsPlatform())
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    assert not hasattr(os, "fchmod")
+
+    path = tmp_path / "orchestration.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "board_slug": "demo",
+                "repo_root": str(tmp_path),
+                "base_ref": "refs/heads/main",
+                "worktree_dir": ".worktrees",
+                "branch_prefix": "wt/",
+                "presets": {"unit": "pytest -q"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o640)
+
+    payload = manifest.load_json(path)
+    payload["schema_version"] = 2
+    payload["presets"] = {"unit": {"command": "pytest -q"}}
+    staged = cli._stage_manifest(path, payload)
+    try:
+        assert manifest.load_manifest(staged).schema_version == 2
+        if os.name != "nt":
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o640
+    finally:
+        staged.unlink(missing_ok=True)
+
+    dry = cli.migrate_board_presets(path, None, dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["written"] is False
+    assert manifest.load_json(path)["schema_version"] == 1
+
+    applied = cli.migrate_board_presets(path, None, dry_run=False)
+    assert applied["written"] is True
+    migrated = manifest.load_manifest(path)
+    assert migrated.schema_version == 2
+    assert migrated.presets["unit"].command == "pytest -q"
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_windows_staged_mode_failure_is_a_contract_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(_platform, "current", lambda: _platform.WindowsPlatform())
+    path = tmp_path / "orchestration.json"
+    path.write_text("{}\n", encoding="utf-8")
+
+    def deny(target: Any, mode: int) -> None:
+        raise PermissionError(13, "denied", str(target))
+
+    monkeypatch.setattr(os, "chmod", deny)
+    with pytest.raises(ContractError) as exc:
+        cli._stage_manifest(path, {"schema_version": 2})
+    assert exc.value.code == "MANIFEST_WRITE_FAILED"
+    assert list(tmp_path.glob(".orchestration.json.*.tmp")) == []
