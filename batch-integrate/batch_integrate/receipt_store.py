@@ -21,13 +21,12 @@ import hmac
 import json
 import os
 import re
-import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import _platform, config
 from .errors import ContractError
 
 PREDICATE_TYPE_V2 = "https://hermes-interlock.dev/worktree-gate/receipt/v2"
@@ -86,8 +85,8 @@ def validate_key(path: str | Path, *, forbidden_roots: tuple[Path, ...] = ()) ->
         except ValueError:
             continue
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"key must live outside {root}")
-    if stat.S_IMODE(candidate.stat().st_mode) & 0o077:
-        raise ContractError("RECEIPT_KEY_UNAVAILABLE", "key must be mode 0600")
+    if not _platform.key_permissions_ok(candidate):
+        raise ContractError("RECEIPT_KEY_UNAVAILABLE", _platform.key_permission_detail())
     key = candidate.read_bytes()
     if len(key) < KEY_MIN_BYTES:
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"key must be at least {KEY_MIN_BYTES} bytes")

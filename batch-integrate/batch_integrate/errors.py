@@ -22,6 +22,10 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "EVIDENCE_FOREIGN_KEY": "Receipt was signed by a different key than the one in use.",
     "GH_DISABLED": "Opening a pull request is opt-in; pass the explicit gh flag.",
     "GH_FAILED": "Creating the pull request with gh failed.",
+    "POSIX_SHELL_MISSING": (
+        "No POSIX shell is available to run presets; install Git for Windows or configure HERMES_GATE_SHELL."
+    ),
+    "PLATFORM_UNSUPPORTED": "This host platform cannot provide the process isolation the run requires.",
 }
 
 
