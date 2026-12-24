@@ -44,8 +44,13 @@ manifest objects, and a finished worktree is retired without discarding a
 branch that still carries unmerged commits. Both are idempotent and refuse on
 ambiguity instead of guessing.
 
-Commands that are specified but not implemented in this build raise
-``NOT_IMPLEMENTED`` instead of pretending to work.
+``allowlist`` is read-only: ``--check`` diffs the gate subcommands a read-only
+reviewer needs against the ``allowed_runners`` entry for the role that owns
+``--profile`` in ``<hermes_root>/role-guard.yaml`` (parsed as YAML data, never
+written, and without importing ``role-guard``); it exits 0 on an exact match,
+1 on drift and 2 when the config is missing, malformed or unsafe. ``--print``
+emits the sorted reviewer set as one YAML line ready to paste into
+``allowed_runners``.
 """
 
 from __future__ import annotations
@@ -55,19 +60,18 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
-import select
 import stat
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import config, evidence, harvest, manifest, verify, worktrees
+from . import _platform, config, evidence, harvest, manifest, verify, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
@@ -82,7 +86,8 @@ SIGNAL_REVIEW_RUN = "review-run"
 #: preset can never collide with it.
 REVIEW_PRESET = "_review"
 
-ATTESTATION_TTY_PATH = "/dev/tty"
+#: POSIX attestation path; the Windows console pair is ``CONIN$``/``CONOUT$``.
+ATTESTATION_TTY_PATH = _platform.ATTESTATION_TTY_POSIX
 NONCE_BYTES = 4
 
 
@@ -117,8 +122,121 @@ def load_board(board: str, settings: config.Settings | None = None, root: Path |
     return loaded
 
 
-def _not_implemented(name: str) -> int:
-    raise ContractError("NOT_IMPLEMENTED", f"`hermes gate {name}`")
+#: Gate subcommands a read-only reviewer needs, sorted, under any runner key.
+REVIEWER_SUBCOMMANDS = ("collect", "review-run", "verify")
+#: Operator-only subcommands refused when they appear in an allowlist.
+DEFAULT_OPERATOR_ONLY_COMMANDS = ("approve-merge",)
+ROLE_GUARD_NAME = "role-guard.yaml"
+_RUNNER_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SUBCOMMAND_NAME = re.compile(r"^(?:\*|[A-Za-z0-9_.-]+)$")
+
+
+def _invalid_config(path: Path, detail: str) -> ContractError:
+    return ContractError("CONFIG_INVALID", f"{path}: {detail}")
+
+
+def _load_role_guard(path: Path) -> Mapping[str, Any]:
+    """Read ``role-guard.yaml`` as data; never imports role-guard and never writes."""
+    if not path.is_file():
+        raise _invalid_config(path, "role configuration is missing")
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - PyYAML is a declared dependency
+        raise _invalid_config(path, "PyYAML is required to parse role-guard.yaml") from None
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise _invalid_config(path, f"cannot be read: {exc}") from None
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        raise _invalid_config(path, "not valid YAML") from None
+    if not isinstance(data, Mapping):
+        raise _invalid_config(path, "must be a mapping of settings")
+    return data
+
+
+def _string_list(value: Any, *, what: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise ContractError("CONFIG_INVALID", f"{what} must be a list of strings")
+    return tuple(item.strip() for item in value)
+
+
+def _role_runners(spec: Mapping[str, Any], role: str, path: Path) -> dict[str, tuple[str, ...]]:
+    raw = spec.get("allowed_runners", {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise _invalid_config(path, f"role {role!r} allowed_runners must be a mapping")
+    runners: dict[str, tuple[str, ...]] = {}
+    for binary, subcommands in raw.items():
+        if not isinstance(binary, str) or not _RUNNER_NAME.match(binary):
+            raise _invalid_config(path, f"role {role!r} allowed_runners has invalid binary {binary!r}")
+        if not isinstance(subcommands, list):
+            raise _invalid_config(path, f"role {role!r} runner {binary!r} subcommands must be a list")
+        compiled: list[str] = []
+        for sub in subcommands:
+            if not isinstance(sub, str) or not _SUBCOMMAND_NAME.match(sub.strip()):
+                raise _invalid_config(path, f"role {role!r} runner {binary!r} has invalid subcommand {sub!r}")
+            compiled.append(sub.strip())
+        runners[binary] = tuple(compiled)
+    return runners
+
+
+def _role_for_profile(data: Mapping[str, Any], profile: str, path: Path) -> tuple[str, dict[str, tuple[str, ...]]]:
+    """Resolve ``profile`` to its role and compiled ``allowed_runners``."""
+    if not profile:
+        raise ContractError("UNMAPPED_PROFILE", f"no --profile: cannot resolve a role in {path}")
+    operators = _string_list(data.get("operator_profiles"), what=f"{path}: operator_profiles")
+    role_map = data.get("roles")
+    if not isinstance(role_map, Mapping) or not role_map:
+        raise _invalid_config(path, "roles must be a non-empty mapping")
+    if profile in operators:
+        raise ContractError(
+            "UNMAPPED_PROFILE", f"{profile!r} is an operator profile and owns no role allowlist ({path})"
+        )
+    compiled: dict[str, dict[str, tuple[str, ...]]] = {}
+    matches: list[str] = []
+    for name, spec in role_map.items():
+        if not isinstance(name, str) or not name.strip():
+            raise _invalid_config(path, f"role name {name!r} must be a non-empty string")
+        if not isinstance(spec, Mapping):
+            raise _invalid_config(path, f"role {name!r} must be a mapping")
+        profiles = spec.get("profiles")
+        if not isinstance(profiles, list) or not all(isinstance(p, str) and p.strip() for p in profiles):
+            raise _invalid_config(path, f"role {name!r} profiles must be a list of profile names")
+        compiled[name] = _role_runners(spec, name, path)
+        if profile in {p.strip() for p in profiles}:
+            matches.append(name)
+    if not matches:
+        raise ContractError("UNMAPPED_PROFILE", f"profile {profile!r} is not mapped to a role in {path}")
+    if len(matches) > 1:
+        raise _invalid_config(path, f"profile {profile!r} is mapped to multiple roles: {', '.join(sorted(matches))}")
+    return matches[0], compiled[matches[0]]
+
+
+def _operator_only_commands(data: Mapping[str, Any], path: Path) -> tuple[str, ...]:
+    if "operator_only_commands" not in data:
+        return DEFAULT_OPERATOR_ONLY_COMMANDS
+    raw = data["operator_only_commands"]
+    if raw is None:
+        return ()
+    commands = _string_list(raw, what=f"{path}: operator_only_commands")
+    if not all(_SUBCOMMAND_NAME.match(command) and command != "*" for command in commands):
+        raise _invalid_config(path, "operator_only_commands must be concrete subcommand names")
+    return commands
+
+
+def _allowlist_diff(required: tuple[str, ...], actual: tuple[str, ...]) -> tuple[list[str], list[str], bool]:
+    """Return ``(missing, extra, wildcard)`` for one runner."""
+    if "*" in actual:
+        return [], ["*"], True
+    actual_set = set(actual)
+    missing = sorted(set(required) - actual_set)
+    extra = sorted(actual_set - set(required))
+    return missing, extra, False
 
 
 def _receipt_key_path(settings: config.Settings) -> Path:
@@ -150,45 +268,9 @@ def sign_with_signal(receipt: dict[str, Any], signal: str) -> dict[str, Any]:
     return receipt
 
 
-class AttestationTty:
-    """The operator's controlling terminal, opened so an agent's stdin cannot answer."""
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-
-    def write(self, text: str) -> None:
-        os.write(self._fd, text.encode("utf-8"))
-
-    def read_line(self, timeout: float) -> str:
-        ready, _, _ = select.select([self._fd], [], [], timeout)
-        if not ready:
-            raise ContractError("ATTESTATION_FAILED", f"no answer on {ATTESTATION_TTY_PATH} within {timeout:g}s")
-        return os.read(self._fd, 256).decode("utf-8", "replace").strip()
-
-    def close(self) -> None:
-        try:
-            os.close(self._fd)
-        except OSError:  # pragma: no cover - already closed
-            pass
-
-
-def open_attestation_tty() -> AttestationTty:
-    """Open ``/dev/tty``; a redirected or piped invocation is refused, not guessed at."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ContractError(
-            "TTY_REQUIRED",
-            "stdin/stdout are not a terminal, so no human can attest here; run approve-merge from an "
-            "interactive shell (an agent cannot approve a merge)",
-        )
-    try:
-        fd = os.open(ATTESTATION_TTY_PATH, os.O_RDWR | os.O_NOCTTY)
-    except OSError as exc:
-        raise ContractError("TTY_REQUIRED", f"{ATTESTATION_TTY_PATH}: {exc}") from exc
-    try:
-        termios.tcflush(fd, termios.TCIFLUSH)
-    except termios.error:  # pragma: no cover - non-tty fd in tests
-        pass
-    return AttestationTty(fd)
+def open_attestation_tty() -> Any:
+    """Open the operator's terminal; a redirected or piped invocation is refused, not guessed at."""
+    return _platform.open_attestation_tty()
 
 
 def resolve_task_head(layout: worktrees.Layout, task: str) -> tuple[str, str]:
@@ -241,8 +323,8 @@ def _stage_manifest(path: Path, payload: Mapping[str, Any]) -> Path:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            _platform.apply_staged_mode(handle.fileno(), tmp, mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -844,7 +926,7 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             "receipt": str(path),
             "keyid": evidence.keyid(key),
             "nonce_sha256": hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
-            "tty": ATTESTATION_TTY_PATH,
+            "tty": _platform.attestation_label(),
             "attested_at": round(time.time(), 3),
         }
     finally:
@@ -899,8 +981,6 @@ def _harvest_check(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     """Run one preset on the host-wide queue and publish a signed receipt."""
-    if args.functional_only:
-        raise ContractError("NOT_IMPLEMENTED", "`hermes gate verify --functional-only`")
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     board = resolve_board(args.board)
@@ -984,7 +1064,37 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_allowlist(args: argparse.Namespace) -> int:
-    return _not_implemented("allowlist")
+    """Print the reviewer set or diff it against the role's allowlist (read-only)."""
+    runner = (args.runner or "").strip()
+    if not runner or not _RUNNER_NAME.match(runner):
+        raise ContractError("CONFIG_INVALID", f"invalid --runner {args.runner!r}")
+    if args.print_:
+        print(f"{runner}: [{', '.join(REVIEWER_SUBCOMMANDS)}]")
+        return 0
+    profile = (args.profile or "").strip()
+    path = config.hermes_root() / ROLE_GUARD_NAME
+    data = _load_role_guard(path)
+    role, runners = _role_for_profile(data, profile, path)
+    operator_only = _operator_only_commands(data, path)
+    for binary, subcommands in sorted(runners.items()):
+        for sub in subcommands:
+            if sub in operator_only:
+                raise ContractError(
+                    "ALLOWLIST_OPERATOR_ONLY",
+                    f"role {role!r} runner {binary!r} lists operator-only {sub!r} in {path}",
+                )
+    missing, extra, wildcard = _allowlist_diff(REVIEWER_SUBCOMMANDS, runners.get(runner, ()))
+    print(f"role {role} profile {profile} runner {runner}")
+    if missing:
+        print(f"  missing: {', '.join(missing)}")
+    if extra:
+        note = " (wildcard grants every subcommand, including operator-only ones)" if wildcard else ""
+        print(f"  extra: {', '.join(extra)}{note}")
+    if not missing and not extra:
+        print("  match")
+        return 0
+    print("  drift")
+    return 1
 
 
 def _layout(args: argparse.Namespace) -> tuple[worktrees.Layout, str]:
@@ -1031,7 +1141,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:  # pragma: no cover - argparse always sets it
-        raise ContractError("NOT_IMPLEMENTED", "no subcommand")
+        raise ContractError("USAGE", "no subcommand handler")
     return int(handler(args) or 0)
 
 
@@ -1212,7 +1322,6 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--repo", help="tree to run the preset in (default: the manifest repo_root, e.g. a task worktree)"
     )
     verify.add_argument("--profile", help="profile name for env_by_profile and the receipt runner field")
-    verify.add_argument("--functional-only", action="store_true")
     verify.set_defaults(handler=cmd_verify)
 
     collect = subs.add_parser(

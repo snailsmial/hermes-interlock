@@ -1,26 +1,37 @@
 # Implementation status
 
-Verified state of branch `m4-kanban-ops` (PR #18 into `dev`), which carries
-M1–M4. Re-run the commands below instead of trusting these tables — they are a
-snapshot, not a contract.
+Verified state of `dev` at `c919b67` (`M4 kanban ops (#18)`) with the approved
+follow-up batch merged alongside this document: GH #19 (`1c679ee`), GH #20
+(`632611d`), GH #21 (`f288b55`), GH #22 (`7e7f8a3`), GH #23 (`ddc0c9a`),
+GH #24 (`7c3d68b`, `6c53a67`), GH #26 (`ef94906`). Re-run the commands below
+instead of trusting these tables — they are a snapshot, not a contract.
 
-Verification snapshot: `make check` green (ruff check clean, `ruff format --check`
-91 files, 436 tests), `make validate` green for all four modules on the
-pre-merge tree. CI targets 3.11 and 3.13 on `ubuntu-latest` and `macos-latest`;
-no green CI run has been observed on PR #18 yet (the workflow needs a pushed,
-conflict-free head).
+Verification snapshot on the `c919b67` base: `make check` gives ruff check clean,
+`ruff format --check` 91 files, and 436 tests (429 per-module plus shared root
+tests); `make validate` passes for all four modules. `make check`'s pytest step
+has one known ambient-environment failure in shells that export the deprecated
+`HERMES_REVIEW_EVIDENCE_KEY_FILE` alias:
+`worktree-gate/tests/test_verify.py::test_verify_cli_negative_paths` deletes
+only the new `HERMES_GATE_EVIDENCE_KEY_FILE`, so it fails there at base
+`c919b67` and passes in a clean environment. The follow-up branches add the
+tests named below. On `dev`, the `ci` and `plugin-validate` workflows have a
+green run for the M4 merge `c919b67` (`gh run list --branch dev`); the macOS
+test job is skipped on pull requests, and the Windows jobs added by GH #23 have
+no hosted green run observed yet, so native Windows support is not claimed.
 
 ## Module matrix
 
-| Module | Hook | CLI surface | Tests |
+| Module | Hook | CLI surface | Tests at `c919b67` |
 | --- | --- | --- | --- |
 | `role-guard` | `pre_tool_call` | none | 81 |
-| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 12 of 13 commands real | 225 |
+| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 13 of 13 commands real (`allowlist` via GH #26) | 225 |
 | `batch-integrate` | none | `hermes integrate run\|pr-metadata\|pr-check` | 53 |
 | `kanban-ops` | none | `hermes flow stats\|observe\|init` | 70 |
 
 Per-module total: 429 tests; the repo-root run collects 436 (includes shared
-contract tests).
+contract tests). GH #19–#24 and GH #26 add suites for the platform seams, host
+setup, read protection and `allowlist`; recount on the integrated tree with the
+loop in [How to re-verify](#how-to-re-verify).
 
 ## `role-guard` — implemented (M1 done)
 
@@ -40,6 +51,22 @@ contract tests).
   (`{hermes_root}(?:/profiles/[^/]+)?`), so host-installed `plugins/`,
   `config.yaml`, `SOUL.md` and `bin/` stay protected while a builder can still
   edit this repository's own `worktree-gate/worktree_gate/*`.
+- Path matching is platform-canonical (GH #19): `ntpath`/`posixpath` are chosen
+  from the OS, regexes compile with `re.IGNORECASE` on Windows, and resolved
+  paths use the same module; tests inject `ntpath` to exercise Windows drive and
+  UNC rules on any OS.
+- Receipt-key read protection (GH #20): tier 1 blocks reads of the worktree-gate
+  receipt key for every profile, operators included — the host default
+  `<hermes_root>/worktree-gate/receipt.key`, `<state_dir>/receipt.key` for
+  `state_dir` in the shared yaml or `HERMES_GATE_STATE_DIR`,
+  `HERMES_GATE_EVIDENCE_KEY_FILE`, its deprecated alias
+  `HERMES_REVIEW_EVIDENCE_KEY_FILE`, and `evidence_key_file` in
+  `<hermes_root>/worktree-gate.yaml`. `protected_read_patterns` is an extension
+  list; its default `[]` cannot disable key protection. File-tool hits are
+  denied `READ_BLOCKED` after normalisation; obvious shell reads naming a key
+  path are denied best-effort only (globs, `cd` chains, command substitution,
+  `sh -c`, scripts and env indirection can avoid the parser). Gate binaries keep
+  access.
 - `policy.py` is the rule engine, `shell_parser.py` the quote-aware shell
   reader, `preverify`-independent: nothing here talks to the board.
 
@@ -53,12 +80,14 @@ contract tests).
 | `collect`, `review-run` | implemented (cross-profile receipts, `ready`/`blocked`) |
 | `approve-merge`, `harvest-check` | implemented (TTY nonce; ancestry verdict) |
 | `migrate-presets`, `reclaim` | implemented (v1 → v2, safe worktree retirement) |
-| `allowlist` | **not implemented** — registered, raises `NOT_IMPLEMENTED` (exit 2) |
+| `allowlist` | implemented (GH #26): read-only diff of reviewer gate subcommands against a role's `allowed_runners`; `--print` / `--check`; exit 0 match, 1 drift or wildcard, 2 missing/invalid config, unmapped profile or operator-only use |
 
-`allowlist` is the one exception to M2's "no command returns `NOT_IMPLEMENTED`"
-criterion (ROADMAP:68); it is tracked separately and is described in
-[`worktree-gate/README.md`](../worktree-gate/README.md) as not shipped rather
-than as working.
+`verify --functional-only` (previously a `NOT_IMPLEMENTED` stub) was removed by
+GH #26, so `grep -n NOT_IMPLEMENTED worktree-gate/worktree_gate/cli.py` returns
+nothing on the merged tree. Native Windows seams (GH #21) live in
+`_platform.py`: `msvcrt` file locks, Job Objects for process-group kill, console
+handling, and manifest-mode staging without `os.fchmod`; POSIX keeps
+`fcntl.flock` and `os.fchmod`.
 
 Supporting modules: `config.py` (host-wide state dir precedence
 `HERMES_GATE_STATE_DIR` > shared yaml > `<hermes_root>/worktree-gate`),
@@ -78,6 +107,9 @@ labels the pre-receipt fallback; `gh pr create` runs only behind `--open-pr`.
 `pr_check.py` lints the PR contract and re-checks the target branch's manifests
 (`MANIFEST_STALE`). Pure Python package with no cross-module imports; runtime
 needs `git`, `gh` for `--open-pr`, and PyYAML for the optional shared config.
+Native Windows support (GH #22) is isolated in `_platform.py`: Job Object
+process cleanup, ACL-based receipt-key handling, and git-bash discovery; the
+root `tests/test_platform_contract.py` shared contract covers the seams.
 
 ## `kanban-ops` — implemented (M4 done)
 
@@ -86,6 +118,16 @@ needs `git`, `gh` for `--open-pr`, and PyYAML for the optional shared config.
 `scaffold.py` (per-role `SOUL.md` + `role-guard.fragment.yaml`, plan-first
 `AGENTS.md`), two bundled skills registered with `ctx.register_skill()`, and a
 bounded (≤4000 char) verification-contract system-prompt section.
+
+`host_setup.py` backs the guided host setup in `hermes flow init` (GH #24):
+preview by default, `--apply` writes without overwriting, `--check` exits 1
+until every host profile is mapped and `role-guard.yaml` is readable. Mappings
+come only from `--map <role>=<profile>` / `--operator <profile>`; every profile
+`list_profiles()` finds (always including the root `default` profile) must be
+named. It writes `<hermes_root>/role-guard.yaml`,
+`<hermes_root>/.agents/<role>/SOUL.md` and `role-guard.fragment.yaml`, and a
+missing project `AGENTS.md`; it never enables plugins or runs `gate keygen` —
+it prints those commands. Supported platforms are `darwin` and `linux`.
 
 ## Deliberately not shipped
 
@@ -100,9 +142,10 @@ command in this repository flips a card's state.
 
 | Gap | State |
 | --- | --- |
-| `hermes gate allowlist` | registered but raises `NOT_IMPLEMENTED`; open card, not part of M1–M4 |
 | Verify preset for this repository | none registered in `<hermes_root>/bin/verify-presets.conf`; `make check` / `make validate` are the gate here |
-| `fcntl.flock` on CI | unverified — the workflow exists but no green run has been observed on PR #18 |
+| Windows hosted CI | `test-windows` and `validate-windows` jobs exist (GH #23); no hosted green run observed yet, so native Windows support is not claimed |
+| `fcntl.flock` / Windows lock seam on CI | POSIX lock path is exercised by the green M4 `ci` run on `dev`; the Windows `msvcrt` lock path (GH #21) awaits a hosted Windows run |
+| Verify negative-path test in this shell | `test_verify_cli_negative_paths` fails only when `HERMES_REVIEW_EVIDENCE_KEY_FILE` is exported; clean env passes |
 | Release: tags, catalog entry with 40-hex `sha` | none (M5) |
 
 ## How to re-verify
@@ -111,7 +154,8 @@ command in this repository flips a card's state.
 make check                      # ruff check + ruff format --check + pytest
 make validate                   # hermes plugins validate ./<module> × 4
 git log --oneline --merges      # one merge commit per landed card
-git log --oneline -1            # what this snapshot describes
+git log --oneline -1            # what this snapshot describes (dev head)
+gh run list --branch dev        # CI state on dev (ci, plugin-validate)
 ```
 
 Per-module test counts (the local `rtk-rewrite` tooling compresses interactive
@@ -124,7 +168,8 @@ for d in role-guard worktree-gate batch-integrate kanban-ops; do
 done
 ```
 
-Stub check — exactly one `NOT_IMPLEMENTED` handler is expected (`allowlist`):
+Stub check — no `NOT_IMPLEMENTED` is expected in the merged `cli.py` (GH #26
+implemented `allowlist` and removed the `--functional-only` stub):
 
 ```bash
 grep -n "NOT_IMPLEMENTED" worktree-gate/worktree_gate/cli.py

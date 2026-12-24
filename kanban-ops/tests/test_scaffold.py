@@ -152,7 +152,7 @@ def test_sorted_roles_make_the_contract_order_stable(tmp_path):
     assert first == second
 
 
-def test_cli_init_writes_the_tree(roots, capsys):
+def test_cli_init_writes_the_tree(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots
@@ -165,6 +165,9 @@ def test_cli_init_writes_the_tree(roots, capsys):
             str(project),
             "--roles",
             "builder",
+            "--map",
+            "builder=builder",
+            "--apply",
             "--base-branch",
             "chore/dev-setup",
             "--verify-command",
@@ -172,12 +175,13 @@ def test_cli_init_writes_the_tree(roots, capsys):
         ]
     )
     assert code == 0
+    assert (hermes_root / "role-guard.yaml").is_file()
     assert (hermes_root / ".agents" / "builder" / "SOUL.md").is_file()
     assert (project / "AGENTS.md").is_file()
     assert capsys.readouterr().out.strip()
 
 
-def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys):
+def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots

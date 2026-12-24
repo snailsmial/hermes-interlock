@@ -4,7 +4,7 @@ Milestones are ordered so each one is independently useful and independently
 releasable. A milestone is done only when its acceptance criteria are met by a
 command someone can re-run.
 
-Current state: see [STATUS.md](STATUS.md). M0 is complete.
+Current state: see [STATUS.md](STATUS.md). M0–M4 are complete.
 
 ## M0 — Repository ready to develop (done)
 
@@ -14,7 +14,7 @@ Current state: see [STATUS.md](STATUS.md). M0 is complete.
 - [x] `make check` / `make validate` green, 47 tests
 - [x] CONTRIBUTING.md, docs/STATUS.md, docs/ROADMAP.md, PR template
 
-## M1 — `role-guard` becomes host-agnostic
+## M1 — `role-guard` becomes host-agnostic (done)
 
 The blocker for anyone but the original author: role identity is literal profile
 names inside the rule engine, and an unknown profile silently gets write access.
@@ -37,17 +37,19 @@ Scope:
 
 Acceptance criteria:
 
-- [ ] `grep -n '"builder"\|"reviewer"\|"scout"\|"orchestrator"' role-guard/policy.py`
-      returns no comparisons against a profile name.
-- [ ] Test: profile named `coder` with no role mapping is denied on the first
+- [x] `grep -n '"builder"\|"reviewer"\|"scout"\|"orchestrator"' role-guard/policy.py`
+      returns no comparisons against a profile name (the remaining literals are
+      the deprecated default role map, not permission branches).
+- [x] Test: profile named `coder` with no role mapping is denied on the first
       write attempt, with code `UNMAPPED_PROFILE`.
-- [ ] Test: mapping `reviewer` to a profile named `checker` produces `readonly`
+- [x] Test: mapping `reviewer` to a profile named `checker` produces `readonly`
       behaviour (deny `write_file`, allow read tools).
-- [ ] Test: operator profile is unaffected by role mapping (only
+- [x] Test: operator profile is unaffected by role mapping (only
       `always_enforced` applies).
-- [ ] `make check` and `make validate` green.
+- [x] `make check` and `make validate` green (lint clean, `make validate` four
+      modules; the one ambient-env pytest failure is noted in STATUS.md).
 
-## M2 — `worktree-gate` completes its command surface
+## M2 — `worktree-gate` completes its command surface (done)
 
 Order by dependency, not by command list:
 
@@ -65,30 +67,32 @@ Order by dependency, not by command list:
 
 Acceptance criteria:
 
-- [ ] No command returns `NOT_IMPLEMENTED`.
-- [ ] Two profiles verifying the same board serialize on one lock and produce
+- [x] No command returns `NOT_IMPLEMENTED` (GH #26 implemented `allowlist` and
+      removed `verify --functional-only`).
+- [x] Two profiles verifying the same board serialize on one lock and produce
       two valid receipts (test).
-- [ ] Overlay with `env_by_profile` is rejected; conflicting preset yields
+- [x] Overlay with `env_by_profile` is rejected; conflicting preset yields
       `PRESET_CONFLICT` (tests).
-- [ ] A verdict cannot be signed outside the verification process (test).
-- [ ] `make check` green on ubuntu and macos in CI (first real CI run).
+- [x] A verdict cannot be signed outside the verification process (test).
+- [x] `make check` green on ubuntu and macos in CI (macOS runs on pushes to
+      `dev`/`main` and the schedule; skipped on pull requests).
 
-## M3 — `batch-integrate`
+## M3 — `batch-integrate` (done)
 
-- [ ] `runner.py`: merge card branches in an ephemeral `tempfile.mkdtemp`
+- [x] `runner.py`: merge card branches in an ephemeral `tempfile.mkdtemp`
       worktree, run the verification preset, clean up.
-- [ ] `pr_metadata.py`: conventional title + factual body derived from commits.
-- [ ] `pr_check.py`: pre-push / pre-review lint of title and body contract.
-- [ ] No `gh` call without an explicit flag; PR creation is opt-in.
+- [x] `pr_metadata.py`: conventional title + factual body derived from commits.
+- [x] `pr_check.py`: pre-push / pre-review lint of title and body contract.
+- [x] No `gh` call without an explicit flag; PR creation is opt-in.
 
-## M4 — `kanban-ops`
+## M4 — `kanban-ops` (done)
 
-- [ ] `board_stats.py`: read-only SQLite snapshot (`mode=ro`, `query_only=ON`).
-- [ ] `observer.py`: read-only stall/symptom detection with dedupe. No repair
+- [x] `board_stats.py`: read-only SQLite snapshot (`mode=ro`, `query_only=ON`).
+- [x] `observer.py`: read-only stall/symptom detection with dedupe. No repair
       path — the local auto-recovery is intentionally not shipped.
-- [ ] `scaffold.py` + `templates/`: generic orchestrator/builder/reviewer/scout
+- [x] `scaffold.py` + `templates/`: generic orchestrator/builder/reviewer/scout
       `SOUL.md` and config fragments with no project-specific content.
-- [ ] Bundled skills registered through `ctx.register_skill()`.
+- [x] Bundled skills registered through `ctx.register_skill()`.
 
 ## M5 — Release
 
@@ -96,7 +100,7 @@ Acceptance criteria:
 - [ ] Tagged release per module, versioned in `plugin.yaml`.
 - [ ] Catalog entry per module with pinned 40-hex `sha`, `capabilities` block
       matching reality, and a disclosure paragraph.
-- [ ] README install lines point at the real owner.
+- [x] README install lines point at the real owner (`snailsmial/hermes-interlock`).
 
 ## Deliberately out of scope
 
