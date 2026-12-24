@@ -29,7 +29,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "COMMAND_TIMEOUT": "Preset command exceeded its timeout.",
     "TITLE_GATED": "Task title is operator-only.",
     "OPERATOR_ONLY": "This command is a human operator action and refuses to run inside an agent task.",
-    "TTY_REQUIRED": "This command needs an interactive terminal on /dev/tty.",
+    "TTY_REQUIRED": "This command needs an interactive terminal.",
     "ATTESTATION_FAILED": "The operator nonce did not match or timed out.",
     "RECEIPT_NOT_REVIEW": "Receipt was not produced by review-run.",
     "EVIDENCE_SIGNAL_MISSING": "Receipt carries no verification_signal; it needs --allow-legacy-receipt.",
@@ -40,6 +40,10 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "REF_UNRESOLVED": "The configured target ref is not a resolvable commit in this repository.",
     "WORKTREE_AMBIGUOUS": "Layout is ambiguous; refusing to guess.",
     "NOT_IMPLEMENTED": "This subcommand is not implemented in this build.",
+    "POSIX_SHELL_MISSING": (
+        "No POSIX shell is available to run presets; install Git for Windows or configure HERMES_GATE_SHELL."
+    ),
+    "PLATFORM_UNSUPPORTED": "This host platform cannot provide the isolation the command requires.",
 }
 
 
