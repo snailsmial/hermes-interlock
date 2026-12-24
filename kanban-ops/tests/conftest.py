@@ -55,6 +55,30 @@ def insert_task(conn: sqlite3.Connection, **fields) -> None:
 
 
 @pytest.fixture
+def hermetic_host(monkeypatch):
+    """Make ``detect_host`` deterministic so no test reads the real machine."""
+    import kanban_ops_plugin as plugin
+
+    setup = plugin.host_setup
+
+    def detect(hermes_root: Path) -> object:
+        config_path = hermes_root / setup.CONFIG_FILENAME
+        return setup.Host(
+            platform="linux",
+            hermes_version="1.0.8",
+            requires_hermes=setup.required_hermes(),
+            git="/usr/bin/git",
+            gh=None,
+            profiles=setup.list_profiles(hermes_root),
+            config_path=config_path,
+            config_exists=setup._path_present(config_path),
+        )
+
+    monkeypatch.setattr(setup, "detect_host", detect)
+    return detect
+
+
+@pytest.fixture
 def make_board(tmp_path):
     def _make(tasks=(), name="board.db"):
         path = tmp_path / name
