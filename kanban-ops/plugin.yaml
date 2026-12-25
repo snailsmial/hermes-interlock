@@ -1,20 +1,24 @@
 name: kanban-ops
 label: Kanban Ops & Workflows
-version: 0.3.0
+version: 0.4.0
 manifest_version: 2
 api_version: 1
 license: MIT
 homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/kanban-ops
 author: snailb
 description: >
-  Read-only board statistics, a stalled-card observer, role profile scaffolding,
-  and generic multi-agent kanban orchestration skills.
+  Read-only board statistics, a stalled-card observer, guided host setup
+  (preview-first role mapping, complete role-guard.yaml, printed install/keygen/
+  enable steps, readiness check), role profile scaffolding, and generic
+  multi-agent kanban orchestration skills.
   Disclosure: reads the board SQLite database read-only (`mode=ro` plus
   `PRAGMA query_only=ON`) and writes a small dedupe state file under
-  `<hermes_root>/kanban-ops/`; `hermes flow init` writes role `SOUL.md` and
-  `role-guard.fragment.yaml` files under `<hermes_root>/.agents/` and a project
-  `AGENTS.md` when each file does not already exist. It never writes a profile
-  `config.yaml`, a `plugins/` directory, or to the board.
+  `<hermes_root>/kanban-ops/`; `hermes flow init` previews by default and only
+  with `--apply` writes `<hermes_root>/role-guard.yaml`, role `SOUL.md` and
+  `role-guard.fragment.yaml` files under `<hermes_root>/.agents/`, and a project
+  `AGENTS.md` when each file does not already exist. It never overwrites an
+  existing file, never runs install/keygen/enable commands, and never writes a
+  profile `config.yaml`, a `plugins/` directory, or to the board.
 kind: standalone
 requires_hermes: ">=0.23.6"
 tags: [kanban, observability, skills]
@@ -25,7 +29,7 @@ config_schema:
   auto_register_skills:
     type: bool
     default: true
-    description: "Register the bundled `observe-board` and `scaffold-profiles` skills."
+    description: "Register the bundled `observe-board`, `scaffold-profiles`, and `setup-host` skills."
   auto_register_contract:
     type: bool
     default: true

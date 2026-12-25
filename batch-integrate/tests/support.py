@@ -10,6 +10,8 @@ import secrets
 import subprocess
 from pathlib import Path
 
+from batch_integrate import _platform
+
 GIT_IDENTITY = (
     "-c",
     "user.name=integrate",
@@ -20,6 +22,7 @@ GIT_IDENTITY = (
 )
 
 PREDICATE_V2 = "https://hermes-interlock.dev/worktree-gate/receipt/v2"
+IS_WINDOWS = os.name == "nt"
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -86,15 +89,50 @@ def write_board(
     return path
 
 
+def _restrict_windows_key(path: Path) -> None:
+    user = os.environ.get("USERNAME", "")
+    if not user:
+        raise RuntimeError("USERNAME is required to create a private test key on Windows")
+    domain = os.environ.get("USERDOMAIN", "")
+    principal = f"{domain}\\{user}" if domain else user
+    subprocess.run(["icacls", str(path), "/grant:r", f"{principal}:(F)"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(path), "/inheritance:r"], check=True, capture_output=True)
+    # platform: Python's 0o700 mkdir grants OWNER RIGHTS, which files can keep as a non-inherited entry.
+    subprocess.run(["icacls", str(path), "/remove:g", "*S-1-3-4"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(path), "/setowner", principal], check=True, capture_output=True)
+    if not _platform.key_permissions_ok(path):
+        acl = subprocess.run(["icacls", str(path)], check=True, capture_output=True, text=True).stdout
+        raise AssertionError(f"test key ACL is not private to {principal}: {acl}")
+
+
 def make_key(path: Path) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, key)
     finally:
         os.close(fd)
+    if IS_WINDOWS:
+        _restrict_windows_key(path)
     return key
+
+
+def loosen_key(path: Path) -> None:
+    """Widen a key's permissions to every user, the way the host OS records it.
+
+    Windows' chmod only toggles the read-only attribute and leaves the DACL
+    untouched, so the ACL has to be widened explicitly for a rejection test.
+    """
+    if IS_WINDOWS:
+        subprocess.run(
+            ["icacls", str(path), "/grant", "*S-1-1-0:(R)"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        path.chmod(0o644)
 
 
 def keyid(key: bytes) -> str:

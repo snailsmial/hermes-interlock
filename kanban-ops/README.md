@@ -19,7 +19,7 @@ Two hard rules govern everything here:
 | --- | --- |
 | `hermes flow stats [--db PATH]` | one snapshot: totals, counts per status and per assignee, open card ids |
 | `hermes flow observe [--db PATH] [--state PATH] [--stall-seconds N]` | reports stalled cards, once per transition |
-| `hermes flow init [--roles …] [--hermes-root PATH] [--project PATH] [--base-branch NAME] [--verify-command CMD]` | scaffolds role contracts and a plan-first project contract |
+| `hermes flow init [--roles …] [--map ROLE=PROFILE]… [--operator PROFILE]… [--apply] [--check] [--hermes-root PATH] [--project PATH] [--base-branch NAME] [--verify-command CMD]` | guided host setup: preview files and role-guard.yaml by default, write with `--apply`, report readiness with `--check` |
 
 The board path resolves as `--db` > `HERMES_KANBAN_DB` >
 `<hermes_root>/kanban/boards/<HERMES_KANBAN_BOARD>/kanban.db` > `<hermes_root>/kanban.db`.
@@ -47,44 +47,78 @@ task plus a transition signature of `status|started_at|current_run_id`.
 - A card that leaves `running` has its state dropped, so a later stall is new.
 - The state file is only rewritten when its content would change.
 
-## Scaffolding
+## Guided host setup
+
+`hermes flow init` is a deterministic, preview-first path from a host with
+Hermes profiles to a wired role setup. It writes files only with `--apply` and
+prints — never executes — the plugin install, `hermes gate keygen`, and plugin
+enable commands (with enabling `role-guard` last).
+
+1. **Preflight (read-only):** checks the OS (supported: `darwin`, `linux`),
+   the installed `hermes --version` against the manifest's `requires_hermes`,
+   `git`, optional `gh`, and whether `role-guard.yaml` already exists. A
+   blocking failure stops before any preview or write and exits 2.
+2. **Explicit mapping:** lists the host's profiles — including the root
+   `default` profile the host uses when no profile directory is active — and
+   requires repeatable `--map <role>=<profile>` and `--operator <profile>`
+   flags. It never guesses a role from a profile name and never adds a profile
+   (including `default`) to `operator_profiles` on its own; unmatched host
+   profiles are reported as `unmapped profile(s): …` before the enable command,
+   and `--check` fails while any remain.
+3. **Preview by default:** prints the exact paths and contents that would be
+   written (plus the existing-versus-proposed diff when `role-guard.yaml`
+   already exists). Nothing is written without `--apply`.
+4. **One new file:** `<hermes_root>/role-guard.yaml` is one complete config,
+   with `.agents/<role>/SOUL.md` and `role-guard.fragment.yaml` files plus the
+   project `AGENTS.md` emitted alongside. Every file is created exclusively, so
+   a second `--apply` changes nothing and operator edits survive.
+5. **Readiness check:** `--check` reports ready / not ready with a reason per
+   item (platform, hermes, git, gh, role-guard.yaml, profiles) and exits 1
+   while any blocking item is not ready.
 
 `hermes flow init` writes exactly these files and nothing else:
 
 | Path | Contents |
 | --- | --- |
+| `<hermes_root>/role-guard.yaml` | complete host config: `roles` for mapped roles, `operator_profiles`, `unmapped_profile_policy: deny` |
 | `<hermes_root>/.agents/orchestrator/SOUL.md` | orchestrator contract (`docs_only`) |
 | `<hermes_root>/.agents/builder/SOUL.md` | builder contract (`rw`, never push, never merge) |
 | `<hermes_root>/.agents/reviewer/SOUL.md` | reviewer contract (`readonly`) |
 | `<hermes_root>/.agents/scout/SOUL.md` | scout contract (`scratch_only`) |
+| `<hermes_root>/.agents/<role>/role-guard.fragment.yaml` | per-role `roles.<role>` fragment kept for reference |
 | `AGENTS.md` in the project root | plan-first project contract: base branch, verify command, role table, handoff rules |
 
 Only the roles named by `--roles` are scaffolded; omitting the flag writes all
 four. Each role also gets `role-guard.fragment.yaml` in its directory — its
 `roles.<role>` entry (`profiles`, `mode`, `allow_push`, plus `write_globs` for
 `orchestrator`, `scratch_only` for `scout`, and `allowed_runners` for
-`reviewer`). Merging the `roles` mapping from each fragment into the host's
-shared `role-guard.yaml` keeps every role without overwriting earlier ones. A
-fragment is never a complete profile config, and `config.yaml` is never written.
+`reviewer`). The generated `role-guard.yaml` merges the mapped roles from the
+operator's explicit flags so no manual merge is required; a fragment is never
+a complete profile config, and `config.yaml` is never written.
 
-Every generated file is generic — no project name, board slug, profile name, or
-absolute home path.
+Every template and code path is generic — no project name, board slug, profile
+name, or absolute home path is hardcoded. Profile names appear only as
+operator-supplied `--map` / `--operator` values (or read from the existing
+`role-guard.yaml` for `--check`).
 
 ### Idempotency rule
 
-**An existing file is never overwritten.** `hermes flow init` writes a path only
-when it does not exist yet, so:
+**An existing file is never overwritten.** `hermes flow init --apply` writes a
+path only when it does not exist yet (creation is exclusive, so it cannot write
+through a dangling symlink), so:
 
 - a second run is byte-identical to the first and reports `kept:` for every file;
-- an operator's edit to a generated `SOUL.md`, `role-guard.fragment.yaml`, or
-  `AGENTS.md` survives every rerun;
-- validation happens before the first write, so an unknown role name (exit 2)
-  leaves the target directories untouched — nothing is created on the way to
-  failing.
+- an existing `role-guard.yaml` is preserved and the proposed difference is
+  printed as a unified diff;
+- an operator's edit to a generated `SOUL.md`, `role-guard.fragment.yaml`,
+  `role-guard.yaml`, or `AGENTS.md` survives every rerun;
+- validation (unknown role, malformed mapping, overlapping profile) happens
+  before the first write, so a bad command leaves the target directories
+  untouched — nothing is created on the way to failing.
 
 It also never writes a profile `config.yaml`, a `plugins/` directory, or a
-`.hermes.md`. The scaffold emits the contract a host policy describes; it does not
-enable the policy.
+`.hermes.md`. The flow emits the contract a host policy describes; it does not
+enable the policy or run any command.
 
 ### Why the contract template is not named `AGENTS.md`
 
@@ -99,12 +133,14 @@ the target project — the only filename other tools read — and only when abse
 | Skill | Purpose |
 | --- | --- |
 | `observe-board` | how to snapshot a board and read stall reports without risking the board |
-| `scaffold-profiles` | how to scaffold roles and a plan-first contract, and how to verify idempotency |
+| `scaffold-profiles` | how to preview and apply role contracts and a plan-first contract, and verify idempotency |
+| `setup-host` | how to guide a host operator through preflight, mapping, preview, apply, and `--check` to readiness without configuring the guard yourself |
 
-Both register through `ctx.register_skill()` in `register()` while
+All three register through `ctx.register_skill()` in `register()` while
 `auto_register_skills` is true (the default), so they resolve as
-`kanban-ops:observe-board` and `kanban-ops:scaffold-profiles`. They stay
-procedures: the policy lives in `role-guard`, never in a skill body.
+`kanban-ops:observe-board`, `kanban-ops:scaffold-profiles`, and
+`kanban-ops:setup-host`. They stay procedures: the policy lives in
+`role-guard`, never in a skill body.
 
 ## Configuration
 
@@ -134,5 +170,7 @@ make validate                           # hermes plugins validate ./kanban-ops
 Every claim above is covered by a test: the read-only connection and pragma
 (`tests/test_board_stats.py`), one-event-per-transition with an injected clock and
 an unchanged board mtime (`tests/test_observer.py`), idempotent scaffolding and
-empty-on-invalid-roles (`tests/test_scaffold.py`), and skill registration
-(`tests/test_registration.py`).
+empty-on-invalid-roles (`tests/test_scaffold.py`), host preflight/mapping/
+preview/apply/`--check` (`tests/test_host_setup.py`), skill registration
+(`tests/test_registration.py`), and the generated `role-guard.yaml` loading in
+the real `role-guard` policy (`tests/test_kanban_ops_role_guard_contract.py`).

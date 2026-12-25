@@ -6,6 +6,7 @@ from worktree_gate import manifest
 from worktree_gate.errors import ContractError
 
 FIXTURES = Path(__file__).parent / "fixtures"
+REPO_ROOT = str(Path(__file__).resolve().parent / "demo-repo")
 
 
 def write(tmp_path, data, name="orchestration.json"):
@@ -18,7 +19,7 @@ def base(**extra):
     data = {
         "schema_version": 2,
         "board_slug": "demo",
-        "repo_root": "/tmp/demo-repo",
+        "repo_root": REPO_ROOT,
         "base_ref": "refs/heads/dev",
         "presets": {"unit": {"command": "pytest -q"}},
     }
@@ -102,11 +103,26 @@ def test_timeout_bounds(tmp_path):
         manifest.load_manifest(write(tmp_path, base(presets={"u": {"command": "x", "timeout_seconds": 5}})))
 
 
-def test_v1_and_v2_fixtures_normalize_identically():
-    v1 = manifest.load_manifest(FIXTURES / "manifest_v1.json")
-    v2 = manifest.load_manifest(FIXTURES / "manifest_v2.json")
+def test_v1_and_v2_fixtures_normalize_identically(tmp_path):
+    def fixture(name):
+        data = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+        data["repo_root"] = REPO_ROOT
+        return write(tmp_path, data, name)
+
+    v1 = manifest.load_manifest(fixture("manifest_v1.json"))
+    v2 = manifest.load_manifest(fixture("manifest_v2.json"))
     assert v1.schema_version == v2.schema_version == 2
     assert v1.to_dict() == v2.to_dict()
+
+
+def test_schema_repo_root_accepts_posix_and_windows_absolute_paths():
+    import re
+
+    pattern = manifest.load_schema("orchestration")["properties"]["repo_root"]["pattern"]
+    for path in ("/tmp/demo-repo", "C:/demo-repo", "C:\\demo-repo", "\\\\server\\share\\repo"):
+        assert re.search(pattern, path), path
+    for path in ("relative/demo-repo", "C:demo-repo", "\\foo"):
+        assert re.search(pattern, path) is None, path
 
 
 @pytest.mark.parametrize("bad", ["", "/abs/", "../escape", "wt/../escape"])
@@ -128,7 +144,7 @@ def test_materialized_main_emits_path_only(tmp_path):
     out = load(tmp_path).to_dict()
     assert set(out) == manifest.HOST_KEYS | {"main"}
     assert set(out["main"]) == {"path"}
-    assert out["main"]["path"] == "/tmp/demo-repo"
+    assert out["main"]["path"] == REPO_ROOT
     for body in out["presets"].values():
         assert set(body) == manifest.HOST_PRESET_KEYS
         assert "serial" not in body

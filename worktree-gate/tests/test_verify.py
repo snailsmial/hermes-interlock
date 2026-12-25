@@ -1,10 +1,10 @@
 """Regression tests for the host-wide verification queue, timeouts and receipts.
 
-Every test drives the real machinery: a real subprocess, a real ``flock`` and a
-real SIGKILL. Nothing here mocks the system under test.
+Every test drives the real machinery: a real subprocess, a real lock and a real
+hard kill (``SIGKILL`` on POSIX, ``TerminateProcess`` on Windows). Nothing here
+mocks the system under test.
 """
 
-import fcntl
 import json
 import os
 import shlex
@@ -16,10 +16,34 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from worktree_gate import cli, evidence, manifest, verify
+from worktree_gate import _platform, cli, evidence, manifest, verify
 from worktree_gate.errors import ContractError
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+
+
+def _python_command(code: str) -> str:
+    """Quote a Python ``-c`` command for the POSIX shell that supervises presets."""
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+
+def _spawn_grandchild_command(pidfile: Path, marker: Path | None = None) -> str:
+    """A preset/hook command that starts a grandchild and records its native pid."""
+    code = (
+        "import pathlib, subprocess, sys; "
+        "grandchild = subprocess.Popen([sys.executable, sys.argv[2], sys.argv[3]]); "
+        "pathlib.Path(sys.argv[1]).write_text(str(grandchild.pid)); "
+    )
+    args = [str(pidfile), "-c", "import time; time.sleep(30)"]
+    if marker is not None:
+        code += "pathlib.Path(sys.argv[4]).write_text(sys.argv[5]); "
+        args.extend([str(marker), "ran"])
+    code += "grandchild.wait()"
+    return " ".join([_python_command(code), *(shlex.quote(arg) for arg in args)])
+
+
+def _hard_kill_signal() -> int:
+    return getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def _preset(**kwargs: Any) -> manifest.Preset:
@@ -31,9 +55,7 @@ def _preset(**kwargs: Any) -> manifest.Preset:
 def _pids_gone(pid, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not _platform.process_alive(pid):
             return True
         time.sleep(0.05)
     return False
@@ -95,6 +117,8 @@ def _setup_cli(
     monkeypatch.setenv("HERMES_GATE_STATE_DIR", str(state))
     monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key))
     monkeypatch.setenv("HERMES_PROFILE", "builder")
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD", "HERMES_EVIDENCE_DIR"):
+        monkeypatch.delenv(name, raising=False)
     return home, state, repo, key
 
 
@@ -116,7 +140,9 @@ def test_verify_serializes_on_the_host_lock(tmp_path, boards):
     home, state, repo = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo"
     repo.mkdir()
     log = tmp_path / "order.log"
-    command = f"sh -c {shlex.quote(f'echo begin >> {log}; sleep 0.6; echo end >> {log}')}"
+    # platform: an unquoted backslash path loses its separators in the POSIX shell.
+    target = shlex.quote(log.as_posix())
+    command = f"sh -c {shlex.quote(f'echo begin >> {target}; sleep 0.6; echo end >> {target}')}"
     for slug in set(boards):
         _write_board(home, repo, slug, command)
     key = evidence.keygen(state / "receipt.key")
@@ -157,7 +183,7 @@ def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     repo.mkdir()
     tree.mkdir()
     head = _git_repo(tree)
-    _write_board(home, repo, "alpha", "pwd", preset="where")
+    _write_board(home, repo, "alpha", _python_command("import os; print(os.getcwd())"), preset="where")
     key = evidence.keygen(state / "receipt.key")
     proc = subprocess.run(
         [
@@ -181,7 +207,7 @@ def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout)
-    assert Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip() == str(tree)
+    assert Path(Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip()).samefile(tree)
     assert summary["commit"] == head
     stored, signature = evidence.read_receipt(Path(summary["receipt"]))
     assert evidence.verify(evidence.validate_key(key), stored, signature)
@@ -205,8 +231,8 @@ def test_preset_guard_refuses_a_second_run_of_the_same_preset(tmp_path):
     state = tmp_path / "state"
     guard = state / "locks" / "unit.lock"
     guard.parent.mkdir(parents=True)
-    holder = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    holder = os.open(guard, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    _platform.lock_exclusive(holder, timeout=1.0, path=guard, what="preset guard")
     try:
         with pytest.raises(ContractError) as exc:
             verify.run_preset(
@@ -216,7 +242,7 @@ def test_preset_guard_refuses_a_second_run_of_the_same_preset(tmp_path):
         # the host lock was released on the way out, so nothing is wedged
         released = os.open(state / "verify.lock", os.O_RDWR)
         try:
-            fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _platform.lock_exclusive(released, timeout=0.5, path=state / "verify.lock", what="verify lock")
         finally:
             os.close(released)
         free = verify.run_preset(
@@ -235,10 +261,9 @@ def test_preset_guard_refuses_a_second_run_of_the_same_preset(tmp_path):
 def test_timeout_kills_the_whole_process_group(tmp_path):
     state = tmp_path / "state"
     pidfile = tmp_path / "child.pid"
-    script = f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; wait"
     started = time.monotonic()
     result = verify.run_preset(
-        _preset(command=f"sh -c {shlex.quote(script)}", timeout_seconds=1),
+        _preset(command=_spawn_grandchild_command(pidfile), timeout_seconds=1),
         board="alpha",
         task="t1",
         repo_root=tmp_path,
@@ -272,9 +297,8 @@ def test_config_default_timeout_applies_when_the_preset_declares_none(tmp_path):
 def test_cleanup_hooks_run_and_are_killed_with_their_children(tmp_path):
     state = tmp_path / "state"
     marker, pidfile = tmp_path / "hook.marker", tmp_path / "hook.pid"
-    script = f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; echo ran > {shlex.quote(str(marker))}; wait"
     result = verify.run_preset(
-        _preset(command="true", cleanup_hooks=(f"sh -c {shlex.quote(script)}",)),
+        _preset(command="true", cleanup_hooks=(_spawn_grandchild_command(pidfile, marker),)),
         board="alpha",
         task="t1",
         repo_root=tmp_path,
@@ -309,13 +333,15 @@ def test_child_env_is_an_allowlist(tmp_path):
     # /bin/sh (and the macOS loader) add a few variables of their own; none of
     # them carries parent environment data.
     shell_injected = {"PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
+    if os.name == "nt":
+        shell_injected |= {"EXEPATH", "MSYSTEM", "PLINK_PROTOCOL", "SYSTEMROOT", "WINDIR"}
     allowed = set(verify.SAFE_ENV) | {"HERMES_EVIDENCE_DIR", "MY_FLAG"} | shell_injected
     assert set(dumped) <= allowed, set(dumped) - allowed
     assert "HERMES_TEST_SECRET" not in dumped
     assert "OTHER_FLAG" not in dumped
     assert dumped["MY_FLAG"] == "on"
-    assert dumped["PWD"] == str(tmp_path)
-    assert dumped["HERMES_EVIDENCE_DIR"] == str(result.evidence_dir)
+    assert Path(dumped["PWD"]) == tmp_path
+    assert Path(dumped["HERMES_EVIDENCE_DIR"]) == result.evidence_dir
     assert result.evidence_dir.is_dir()
     assert all(Path(path).parent == result.evidence_dir for path in result.output_paths)
 
@@ -346,7 +372,7 @@ import os, signal, sys
 sys.path.insert(0, {str(PLUGIN_DIR)!r})
 from pathlib import Path
 from worktree_gate import evidence
-os.replace = lambda src, dst: os.kill(os.getpid(), signal.SIGKILL)
+os.replace = lambda src, dst: os.kill(os.getpid(), getattr(signal, "SIGKILL", signal.SIGTERM))
 key = evidence.validate_key({str(key)!r})
 receipt = evidence.build_receipt(key=key, board="demo", task="t1", preset="unit", checks=("unit",),
                                  commit="c" * 40, tree="d" * 40, manifest_digest="sha256:" + "e" * 64,
@@ -354,7 +380,8 @@ receipt = evidence.build_receipt(key=key, board="demo", task="t1", preset="unit"
 evidence.write_receipt(Path({str(receipts)!r}), receipt, evidence.sign(key, receipt))
 """
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True)
-    assert proc.returncode == -signal.SIGKILL, proc.stderr
+    expected = -_hard_kill_signal() if hasattr(signal, "SIGKILL") else signal.SIGTERM
+    assert proc.returncode == expected, proc.stderr
     published = list(receipts.glob("*.json")) if receipts.exists() else []
     assert published == [], "a killed publish must never leave a receipt-shaped file"
     for path in receipts.iterdir() if receipts.exists() else []:
@@ -399,18 +426,17 @@ def test_setsid_orphan_holding_pipe_does_not_wedge_verify_lock(tmp_path):
     state = tmp_path / "state"
     pidfile = tmp_path / "orphan.pid"
     orphan = (
-        f"import subprocess, sys; "
-        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
-        f"start_new_session=True, close_fds=False); "
-        f"open({str(pidfile)!r}, 'w').write(str(p.pid))"
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]], start_new_session=True, close_fds=False); "
+        "pathlib.Path(sys.argv[3]).write_text(str(p.pid)); "
+        "sys.stdout.write(sys.argv[4]); sys.stdout.flush()"
     )
-    child = (
-        f"import sys; sys.stdout.write('before\\n'); sys.stdout.flush(); exec(compile({orphan!r}, '<orphan>', 'exec'))"
-    )
+    args = ["-c", "import time; time.sleep(10)", str(pidfile), "before"]
+    child = " ".join([_python_command(orphan), *(shlex.quote(arg) for arg in args)])
     started = time.monotonic()
     try:
         result = verify.run_preset(
-            _preset(command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}"),
+            _preset(command=child),
             board="alpha",
             task="t1",
             repo_root=tmp_path,
@@ -422,14 +448,14 @@ def test_setsid_orphan_holding_pipe_does_not_wedge_verify_lock(tmp_path):
         assert "before" in result.output_paths[0].read_text(encoding="utf-8")
         held = os.open(state / "verify.lock", os.O_RDWR)
         try:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _platform.lock_exclusive(held, timeout=0.5, path=state / "verify.lock", what="verify lock")
         finally:
             os.close(held)
     finally:
         if pidfile.is_file():
             try:
-                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
-            except (ProcessLookupError, ValueError):
+                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), _hard_kill_signal())
+            except (OSError, ValueError):
                 pass
 
 
@@ -570,18 +596,19 @@ def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
     assert "PRESET_UNKNOWN" in capsys.readouterr().err
 
     monkeypatch.delenv("HERMES_GATE_EVIDENCE_KEY_FILE", raising=False)
+    monkeypatch.delenv("HERMES_REVIEW_EVIDENCE_KEY_FILE", raising=False)
     (tmp_path / "state" / "receipt.key").unlink(missing_ok=True)
     rc_nokey = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
     assert rc_nokey == 2
     assert "RECEIPT_KEY_UNAVAILABLE" in capsys.readouterr().err
 
 
-def test_verify_rejects_functional_only_until_implemented(monkeypatch, tmp_path, capsys):
+def test_verify_rejects_removed_functional_only_flag(monkeypatch, tmp_path, capsys):
     _setup_cli(monkeypatch, tmp_path)
-    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--functional-only"])
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "NOT_IMPLEMENTED" in err
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--functional-only"])
+    assert exc.value.code == 2
+    assert "--functional-only" in capsys.readouterr().err
 
 
 def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(monkeypatch, tmp_path, capsys):

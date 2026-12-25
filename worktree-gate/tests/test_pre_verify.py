@@ -395,6 +395,8 @@ def test_unreadable_board_db_degrades_to_a_warning(workspace):
 
 
 def test_unreadable_evidence_dir_degrades_to_a_warning(workspace):
+    if os.name == "nt":
+        pytest.skip("Windows chmod does not make a directory unreadable")
     if os.geteuid() == 0:
         pytest.skip("root ignores directory modes")
     publish(workspace, preset="lint")

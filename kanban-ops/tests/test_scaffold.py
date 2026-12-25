@@ -152,7 +152,7 @@ def test_sorted_roles_make_the_contract_order_stable(tmp_path):
     assert first == second
 
 
-def test_cli_init_writes_the_tree(roots, capsys):
+def test_cli_init_writes_the_tree(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots
@@ -165,6 +165,9 @@ def test_cli_init_writes_the_tree(roots, capsys):
             str(project),
             "--roles",
             "builder",
+            "--map",
+            "builder=builder",
+            "--apply",
             "--base-branch",
             "chore/dev-setup",
             "--verify-command",
@@ -172,12 +175,13 @@ def test_cli_init_writes_the_tree(roots, capsys):
         ]
     )
     assert code == 0
+    assert (hermes_root / "role-guard.yaml").is_file()
     assert (hermes_root / ".agents" / "builder" / "SOUL.md").is_file()
     assert (project / "AGENTS.md").is_file()
     assert capsys.readouterr().out.strip()
 
 
-def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys):
+def test_cli_init_with_unknown_role_fails_and_writes_nothing(roots, capsys, hermetic_host):
     import kanban_ops_plugin as plugin
 
     hermes_root, project = roots
@@ -249,6 +253,30 @@ def test_dangling_symlink_is_never_written_through(roots, tmp_path):
     assert contract in result.skipped
     assert not outside_soul.exists()
     assert not outside_contract.exists()
+
+
+def test_dangling_symlink_is_refused_before_exclusive_open_follows_it(roots, tmp_path, monkeypatch):
+    """Windows CREATE_NEW follows a dangling symlink; the guard must refuse before opening."""
+    hermes_root, project = roots
+    outside_soul = tmp_path / "outside_soul.md"
+    soul = hermes_root / ".agents" / "builder" / "SOUL.md"
+    soul.parent.mkdir(parents=True)
+    soul.symlink_to(outside_soul)
+
+    real_open = Path.open
+
+    def windows_exclusive_open(self, mode="r", *args, **kwargs):
+        if self == soul and "x" in mode:
+            return real_open(outside_soul, "w", *args, **kwargs)
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", windows_exclusive_open)
+
+    result = build(hermes_root, project, roles=("builder",))
+    assert soul in result.skipped
+    assert soul not in result.souls
+    assert not outside_soul.exists()
+    assert soul.is_symlink()
 
 
 def test_no_emitted_filename_is_a_forbidden_control_file(roots):

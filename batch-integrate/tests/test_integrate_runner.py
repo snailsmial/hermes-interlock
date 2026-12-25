@@ -114,6 +114,64 @@ def test_unknown_branch_and_preset_fail_before_creating_a_worktree(tmp_path: Pat
     assert _no_leftover_worktrees(repo)
 
 
+def test_the_preset_runs_through_the_platform_seam_and_reports_its_real_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    make_branch(repo, "card/seam", {"seam.txt": "ok\n"})
+    board = _board(
+        tmp_path,
+        repo,
+        presets={"verify": {"command": "custom-preset --flag", "timeout_seconds": 3}},
+    )
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakePlatform:
+        def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
+            calls.append((command, kwargs))
+            return 7, False
+
+    monkeypatch.setattr(runner._platform, "current", lambda: FakePlatform())
+
+    result = runner.integrate(board, ["card/seam"], "verify", settings=settings, env={"PATH": "/usr/bin:/bin"})
+
+    assert result.exit_code == 7
+    assert result.error == ""
+    assert result.timed_out is False
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command == "custom-preset --flag"
+    assert kwargs["timeout"] == 3
+    assert kwargs["grace_seconds"] == runner.GRACE_SECONDS
+    assert kwargs["env"]["HERMES_INTEGRATION"] == "1"
+    assert Path(str(kwargs["cwd"])).name == "worktree"
+    assert _no_leftover_worktrees(repo)
+
+
+def test_a_shell_that_cannot_start_is_a_named_contract_error_and_still_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    make_branch(repo, "card/noshell", {"noshell.txt": "ok\n"})
+    board = _board(tmp_path, repo)
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+
+    class MissingShell:
+        def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
+            raise ContractError("POSIX_SHELL_MISSING", "no POSIX shell found")
+
+    monkeypatch.setattr(runner._platform, "current", lambda: MissingShell())
+
+    with pytest.raises(ContractError) as exc:
+        runner.integrate(board, ["card/noshell"], "verify", settings=settings)
+
+    assert exc.value.code == "POSIX_SHELL_MISSING"
+    assert _no_leftover_worktrees(repo)
+    temp_root = tmp_path / "tmp"
+    assert not temp_root.exists() or not any(temp_root.iterdir())
+
+
 def test_keep_leaves_the_worktree_for_inspection_and_reports_why(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     make_branch(repo, "card/kept", {"kept.txt": "ok\n"})
