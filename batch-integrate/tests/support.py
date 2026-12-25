@@ -10,6 +10,8 @@ import secrets
 import subprocess
 from pathlib import Path
 
+from batch_integrate import _platform
+
 GIT_IDENTITY = (
     "-c",
     "user.name=integrate",
@@ -95,7 +97,12 @@ def _restrict_windows_key(path: Path) -> None:
     principal = f"{domain}\\{user}" if domain else user
     subprocess.run(["icacls", str(path), "/grant:r", f"{principal}:(F)"], check=True, capture_output=True)
     subprocess.run(["icacls", str(path), "/inheritance:r"], check=True, capture_output=True)
+    # platform: Python's 0o700 mkdir grants OWNER RIGHTS, which files can keep as a non-inherited entry.
+    subprocess.run(["icacls", str(path), "/remove:g", "*S-1-3-4"], check=True, capture_output=True)
     subprocess.run(["icacls", str(path), "/setowner", principal], check=True, capture_output=True)
+    if not _platform.key_permissions_ok(path):
+        acl = subprocess.run(["icacls", str(path)], check=True, capture_output=True, text=True).stdout
+        raise AssertionError(f"test key ACL is not private to {principal}: {acl}")
 
 
 def make_key(path: Path) -> bytes:

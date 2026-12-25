@@ -140,7 +140,9 @@ def test_verify_serializes_on_the_host_lock(tmp_path, boards):
     home, state, repo = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo"
     repo.mkdir()
     log = tmp_path / "order.log"
-    command = f"sh -c {shlex.quote(f'echo begin >> {log}; sleep 0.6; echo end >> {log}')}"
+    # platform: an unquoted backslash path loses its separators in the POSIX shell.
+    target = shlex.quote(log.as_posix())
+    command = f"sh -c {shlex.quote(f'echo begin >> {target}; sleep 0.6; echo end >> {target}')}"
     for slug in set(boards):
         _write_board(home, repo, slug, command)
     key = evidence.keygen(state / "receipt.key")
@@ -181,7 +183,7 @@ def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     repo.mkdir()
     tree.mkdir()
     head = _git_repo(tree)
-    _write_board(home, repo, "alpha", "pwd", preset="where")
+    _write_board(home, repo, "alpha", _python_command("import os; print(os.getcwd())"), preset="where")
     key = evidence.keygen(state / "receipt.key")
     proc = subprocess.run(
         [
@@ -205,7 +207,7 @@ def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout)
-    assert Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip() == str(tree)
+    assert Path(Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip()).samefile(tree)
     assert summary["commit"] == head
     stored, signature = evidence.read_receipt(Path(summary["receipt"]))
     assert evidence.verify(evidence.validate_key(key), stored, signature)
@@ -338,8 +340,8 @@ def test_child_env_is_an_allowlist(tmp_path):
     assert "HERMES_TEST_SECRET" not in dumped
     assert "OTHER_FLAG" not in dumped
     assert dumped["MY_FLAG"] == "on"
-    assert dumped["PWD"] == str(tmp_path)
-    assert dumped["HERMES_EVIDENCE_DIR"] == str(result.evidence_dir)
+    assert Path(dumped["PWD"]) == tmp_path
+    assert Path(dumped["HERMES_EVIDENCE_DIR"]) == result.evidence_dir
     assert result.evidence_dir.is_dir()
     assert all(Path(path).parent == result.evidence_dir for path in result.output_paths)
 

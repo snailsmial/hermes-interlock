@@ -332,6 +332,7 @@ def test_make_key_sets_a_private_windows_acl_when_windows(monkeypatch: pytest.Mo
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(support.subprocess, "run", fake_run)
+    monkeypatch.setattr(_platform, "key_permissions_ok", lambda path: True)
     key_path = tmp_path / "receipt.key"
     key = support.make_key(key_path)
     principal = "DOMAIN\\user"
@@ -340,6 +341,7 @@ def test_make_key_sets_a_private_windows_acl_when_windows(monkeypatch: pytest.Mo
     assert recorded == [
         ["icacls", str(key_path), "/grant:r", f"{principal}:(F)"],
         ["icacls", str(key_path), "/inheritance:r"],
+        ["icacls", str(key_path), "/remove:g", "*S-1-3-4"],
         ["icacls", str(key_path), "/setowner", principal],
     ]
 
