@@ -311,12 +311,37 @@ def test_loosen_key_widens_the_acl_on_windows_and_the_mode_on_posix(
     support.loosen_key(key_path)
     assert recorded == [["icacls", str(key_path), "/grant", "*S-1-1-0:(R)"]]
     # Windows' chmod only toggles the read-only bit, so it is not what loosens the key.
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    expected_mode = 0o666 if os.name == "nt" else 0o600
+    assert stat.S_IMODE(key_path.stat().st_mode) == expected_mode
 
     monkeypatch.setattr(support, "IS_WINDOWS", False)
     support.loosen_key(key_path)
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o644
+    expected_mode = 0o666 if os.name == "nt" else 0o644
+    assert stat.S_IMODE(key_path.stat().st_mode) == expected_mode
     assert len(recorded) == 1
+
+
+def test_make_key_sets_a_private_windows_acl_when_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("USERDOMAIN", "DOMAIN")
+    monkeypatch.setenv("USERNAME", "user")
+    monkeypatch.setattr(support, "IS_WINDOWS", True)
+    recorded: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(support.subprocess, "run", fake_run)
+    key_path = tmp_path / "receipt.key"
+    key = support.make_key(key_path)
+    principal = "DOMAIN\\user"
+    assert len(key) == 32
+    assert key_path.read_bytes() == key
+    assert recorded == [
+        ["icacls", str(key_path), "/grant:r", f"{principal}:(F)"],
+        ["icacls", str(key_path), "/inheritance:r"],
+        ["icacls", str(key_path), "/setowner", principal],
+    ]
 
 
 def test_runner_module_exposes_the_platform_seam() -> None:

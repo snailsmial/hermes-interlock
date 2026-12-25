@@ -29,21 +29,17 @@ def _python_command(code: str) -> str:
 
 def _spawn_grandchild_command(pidfile: Path, marker: Path | None = None) -> str:
     """A preset/hook command that starts a grandchild and records its native pid."""
-    lines = [
-        "import subprocess, sys",
-        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
-        f"with open({str(pidfile)!r}, 'w', encoding='utf-8') as handle:",
-        "    handle.write(str(grandchild.pid))",
-    ]
+    code = (
+        "import pathlib, subprocess, sys; "
+        "grandchild = subprocess.Popen([sys.executable, sys.argv[2], sys.argv[3]]); "
+        "pathlib.Path(sys.argv[1]).write_text(str(grandchild.pid)); "
+    )
+    args = [str(pidfile), "-c", "import time; time.sleep(30)"]
     if marker is not None:
-        lines.extend(
-            [
-                f"with open({str(marker)!r}, 'w', encoding='utf-8') as handle:",
-                "    handle.write('ran')",
-            ]
-        )
-    lines.append("grandchild.wait()")
-    return _python_command("\n".join(lines))
+        code += "pathlib.Path(sys.argv[4]).write_text(sys.argv[5]); "
+        args.extend([str(marker), "ran"])
+    code += "grandchild.wait()"
+    return " ".join([_python_command(code), *(shlex.quote(arg) for arg in args)])
 
 
 def _hard_kill_signal() -> int:
@@ -335,6 +331,8 @@ def test_child_env_is_an_allowlist(tmp_path):
     # /bin/sh (and the macOS loader) add a few variables of their own; none of
     # them carries parent environment data.
     shell_injected = {"PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
+    if os.name == "nt":
+        shell_injected |= {"EXEPATH", "MSYSTEM", "PLINK_PROTOCOL", "SYSTEMROOT", "WINDIR"}
     allowed = set(verify.SAFE_ENV) | {"HERMES_EVIDENCE_DIR", "MY_FLAG"} | shell_injected
     assert set(dumped) <= allowed, set(dumped) - allowed
     assert "HERMES_TEST_SECRET" not in dumped
@@ -426,18 +424,17 @@ def test_setsid_orphan_holding_pipe_does_not_wedge_verify_lock(tmp_path):
     state = tmp_path / "state"
     pidfile = tmp_path / "orphan.pid"
     orphan = (
-        f"import subprocess, sys; "
-        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
-        f"start_new_session=True, close_fds=False); "
-        f"open({str(pidfile)!r}, 'w').write(str(p.pid))"
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]], start_new_session=True, close_fds=False); "
+        "pathlib.Path(sys.argv[3]).write_text(str(p.pid)); "
+        "sys.stdout.write(sys.argv[4]); sys.stdout.flush()"
     )
-    child = (
-        f"import sys; sys.stdout.write('before\\n'); sys.stdout.flush(); exec(compile({orphan!r}, '<orphan>', 'exec'))"
-    )
+    args = ["-c", "import time; time.sleep(10)", str(pidfile), "before"]
+    child = " ".join([_python_command(orphan), *(shlex.quote(arg) for arg in args)])
     started = time.monotonic()
     try:
         result = verify.run_preset(
-            _preset(command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}"),
+            _preset(command=child),
             board="alpha",
             task="t1",
             repo_root=tmp_path,
