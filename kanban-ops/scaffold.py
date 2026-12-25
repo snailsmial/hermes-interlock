@@ -73,9 +73,14 @@ def render_fragment(role: str) -> str:
 
 
 def _write_new(path: Path, text: str) -> bool:
+    # Windows CREATE_NEW follows a dangling reparse point, so O_EXCL alone is
+    # not enough: refuse any existing entry, including a symlink whose target
+    # is missing, before opening the path for writing.
+    if path.exists() or path.is_symlink():
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # security: O_EXCL prevents writing through a dangling symlink
+        # security: O_EXCL still closes the race on POSIX
         with path.open("x", encoding="utf-8") as handle:
             handle.write(text)
     except FileExistsError:

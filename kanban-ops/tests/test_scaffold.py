@@ -255,6 +255,30 @@ def test_dangling_symlink_is_never_written_through(roots, tmp_path):
     assert not outside_contract.exists()
 
 
+def test_dangling_symlink_is_refused_before_exclusive_open_follows_it(roots, tmp_path, monkeypatch):
+    """Windows CREATE_NEW follows a dangling symlink; the guard must refuse before opening."""
+    hermes_root, project = roots
+    outside_soul = tmp_path / "outside_soul.md"
+    soul = hermes_root / ".agents" / "builder" / "SOUL.md"
+    soul.parent.mkdir(parents=True)
+    soul.symlink_to(outside_soul)
+
+    real_open = Path.open
+
+    def windows_exclusive_open(self, mode="r", *args, **kwargs):
+        if self == soul and "x" in mode:
+            return real_open(outside_soul, "w", *args, **kwargs)
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", windows_exclusive_open)
+
+    result = build(hermes_root, project, roles=("builder",))
+    assert soul in result.skipped
+    assert soul not in result.souls
+    assert not outside_soul.exists()
+    assert soul.is_symlink()
+
+
 def test_no_emitted_filename_is_a_forbidden_control_file(roots):
     hermes_root, project = roots
     build(hermes_root, project)
