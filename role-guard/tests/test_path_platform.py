@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ntpath
 import posixpath
+from collections.abc import Mapping
 
 import policy as policy_module
 import pytest
@@ -13,6 +14,18 @@ from roleguard_support import LEGACY_KEYS
 WINDOWS_ROOT = r"C:\Users\agent\.hermes"
 POSIX_ROOT = "/Users/agent/.hermes"
 SPELLINGS = ("backslash", "forward", "mixed", "case")
+PROFILES = ("default", "builder", "reviewer", "orchestrator", "scout", "unmapped")
+SHELL_TEMPLATES = (
+    "cat {key}",
+    "cat <{key}",
+    'cat "{key}"',
+    "head -n 1 {key}",
+    "grep . {key}",
+    "sed -n 1p {key}",
+    "base64 {key}",
+    "python3 -c 'print(1)' {key}",
+    "cat $HERMES_HOME/worktree-gate/receipt.key",
+)
 
 ROWS = (
     ("role-guard.yaml", "default", "CONTROL_WRITE"),
@@ -44,11 +57,11 @@ def posix_paths(monkeypatch):
     monkeypatch.setattr(policy_module, "_PATH", posixpath)
 
 
-def _policy(root: str, **overrides: object) -> Policy:
+def _policy(root: str, env: Mapping[str, str] | None = None, **overrides: object) -> Policy:
     data: dict[str, object] = dict(LEGACY_KEYS)
     data.setdefault("scratch_roots", [])
     data.update(overrides)
-    return Policy(Config.from_mapping(data), root=root, env={"HERMES_HOME": root})
+    return Policy(Config.from_mapping(data), root=root, env={"HERMES_HOME": root, **(env or {})})
 
 
 def _windows_spellings(rel: str) -> dict[str, str]:
@@ -112,3 +125,80 @@ def test_posix_flavour_rows_keep_their_codes(posix_paths, rel, profile, code):
 def test_posix_flavour_matching_stays_case_sensitive(posix_paths):
     pol = _policy(POSIX_ROOT)
     assert pol.pattern_hit(POSIX_ROOT + "/ROLE-GUARD.YAML", "always") == ""
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("template", SHELL_TEMPLATES)
+def test_windows_shell_key_reads_are_blocked_for_every_profile(windows_paths, profile, template):
+    pol = _policy(WINDOWS_ROOT)
+    key = _windows_spellings("worktree-gate/receipt.key")["backslash"]
+    decision = pol.evaluate("terminal", {"command": template.format(key=key)}, profile)
+    assert decision.code == "READ_BLOCKED", (profile, template)
+
+
+@pytest.mark.parametrize("style", SPELLINGS)
+@pytest.mark.parametrize("template", SHELL_TEMPLATES)
+def test_windows_shell_key_read_spellings_are_blocked(windows_paths, style, template):
+    pol = _policy(WINDOWS_ROOT)
+    key = _windows_spellings("worktree-gate/receipt.key")[style]
+    assert pol.evaluate("terminal", {"command": template.format(key=key)}, "builder").code == "READ_BLOCKED"
+
+
+WINDOWS_QUOTED_SHELL_KEY_READS = (
+    'cat "$HERMES_HOME"/worktree-gate/receipt.key',
+    r'cat "$HERMES_HOME"\worktree-gate\receipt.key',
+    r'cat "C:\Users\agent\.hermes"\worktree-gate\receipt.key',
+    "cat 'C:/Users/agent/.hermes/worktree-gate/'receipt.key",
+    'cat C:/Users/agent/.hermes/worktree-gate/receipt.ke"y"',
+    r"cat C:/Users/agent/.hermes/worktree-gate/receipt\.key",
+)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+@pytest.mark.parametrize("command", WINDOWS_QUOTED_SHELL_KEY_READS)
+def test_windows_quoted_shell_key_reads_are_blocked(windows_paths, profile, command):
+    pol = _policy(WINDOWS_ROOT)
+    decision = pol.evaluate("terminal", {"command": command}, profile)
+    assert decision.code == "READ_BLOCKED", (profile, command)
+
+
+def test_windows_relocated_keys_are_blocked(windows_paths):
+    pol = _policy(WINDOWS_ROOT, env={"HERMES_GATE_STATE_DIR": r"D:\gate-state"})
+    assert pol.evaluate("terminal", {"command": r"cat D:\gate-state\receipt.key"}, "builder").code == "READ_BLOCKED"
+
+    pol = _policy(WINDOWS_ROOT, env={"HERMES_GATE_EVIDENCE_KEY_FILE": r"D:\keys\custom.key"})
+    for profile in ("default", "builder"):
+        assert pol.evaluate("terminal", {"command": r"cat D:\keys\custom.key"}, profile).code == "READ_BLOCKED"
+
+
+def test_windows_shared_config_relocated_key_is_blocked(windows_paths, tmp_path):
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / "worktree-gate.yaml").write_text("state_dir: D:\\gate-state\n", encoding="utf-8")
+    pol = _policy(str(root))
+    assert pol.evaluate("terminal", {"command": r"cat D:\gate-state\receipt.key"}, "builder").code == "READ_BLOCKED"
+
+
+def test_windows_long_path_prefix_key_reads_are_blocked(windows_paths):
+    pol = _policy(WINDOWS_ROOT)
+    long_key = r"\\?\C:\Users\agent\.hermes\worktree-gate\receipt.key"
+    assert pol.evaluate("read_file", {"path": long_key}, "builder").code == "READ_BLOCKED"
+    assert pol.evaluate("terminal", {"command": f"cat {long_key}"}, "builder").code == "READ_BLOCKED"
+
+    pol = _policy(WINDOWS_ROOT, env={"HERMES_GATE_EVIDENCE_KEY_FILE": r"\\?\D:\keys\custom.key"})
+    assert pol.evaluate("read_file", {"path": r"D:\keys\custom.key"}, "builder").code == "READ_BLOCKED"
+    assert pol.evaluate("terminal", {"command": r"cat D:\keys\custom.key"}, "builder").code == "READ_BLOCKED"
+
+
+def test_windows_relative_and_dotdot_key_reads_are_blocked(windows_paths):
+    pol = _policy(WINDOWS_ROOT)
+    workdir = WINDOWS_ROOT
+    for command in (r"cat worktree-gate\receipt.key", r"cat .\worktree-gate\receipt.key"):
+        decision = pol.evaluate("terminal", {"command": command, "workdir": workdir}, "builder")
+        assert decision.code == "READ_BLOCKED", command
+    dotdot = pol.evaluate(
+        "terminal",
+        {"command": r"cat ..\worktree-gate\receipt.key", "workdir": WINDOWS_ROOT + r"\kanban"},
+        "builder",
+    )
+    assert dotdot.code == "READ_BLOCKED"
