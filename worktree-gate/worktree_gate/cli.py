@@ -585,13 +585,25 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def _git_field(repo_root: Path, rev: str) -> str:
-    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", rev], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", rev],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
+    )
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def _git_dirty(repo_root: Path) -> bool:
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, text=True, check=False
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
     )
     return proc.returncode != 0 or bool(proc.stdout.strip())
 

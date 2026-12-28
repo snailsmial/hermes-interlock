@@ -89,6 +89,8 @@ def _git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> subpro
         ["git", "-C", str(root), *GIT_CONFIG, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="strict",
         check=False,
         env=source,
     )

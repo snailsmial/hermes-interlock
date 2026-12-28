@@ -100,7 +100,14 @@ def write_attestation(state_dir: Path, board: str, task: str, record: Mapping[st
 
 
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False)
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
+    )
 
 
 def _oneline(text: str) -> str:

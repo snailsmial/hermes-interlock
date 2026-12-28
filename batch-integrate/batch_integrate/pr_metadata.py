@@ -91,7 +91,15 @@ def open_pull_request(
         if draft:
             arguments.append("--draft")
         try:
-            proc = command(arguments, cwd=str(repo_root or Path.cwd()), capture_output=True, text=True, check=False)
+            proc = command(
+                arguments,
+                cwd=str(repo_root or Path.cwd()),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                check=False,
+            )
         except FileNotFoundError as exc:
             raise ContractError("GH_FAILED", "gh CLI is not installed or not on PATH") from exc
         if getattr(proc, "returncode", 0) != 0:
@@ -130,7 +138,9 @@ def required_sections(board: BoardManifest | None, settings: config.Settings) ->
 
 def _commits(board: BoardManifest, head: str) -> tuple[tuple[str, str], ...]:
     target = target_ref(board)
-    raw = _git(board.repo_root, "log", "--no-merges", "--reverse", "--format=%H%x1f%s", f"{target}..{head}")
+    raw = _git(
+        board.repo_root, "log", "--encoding=UTF-8", "--no-merges", "--reverse", "--format=%H%x1f%s", f"{target}..{head}"
+    )
     records: list[tuple[str, str]] = []
     for line in raw.splitlines():
         if "\x1f" not in line:

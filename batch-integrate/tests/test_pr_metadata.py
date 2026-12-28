@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -237,3 +239,56 @@ def test_open_pull_request_refuses_without_a_head_branch_at_the_attested_commit(
     with pytest.raises(ContractError) as wrong:
         pr_metadata.open_pull_request(meta, head_ref="card/beta", repo_root=repo, runner=never_called)
     assert wrong.value.code == "HEAD_DRIFT"
+
+
+@pytest.mark.parametrize("legacy_encoding", [False, True])
+def test_unicode_git_output_metadata_preserves_commit_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_encoding: bool
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    subject = "feat: thêm 日本語 “x”"
+    head = make_branch(repo, "card/unicode", {"unicode.txt": "fixture"}, message=subject)
+    path = write_board(tmp_path / "home", repo, presets={"verify": {"command": "true"}})
+    board = board_manifest.load(path)
+    if legacy_encoding:
+        # platform: emulate the Windows ANSI subprocess default on every CI OS.
+        monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/unicode",),
+        chain=(),
+        settings=_settings(tmp_path),
+    )
+    assert meta.title == subject
+    assert subject in meta.body
+
+    def local_gh(_args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write('Góp ý 日本語'.encode('utf-8'))"],
+            **kwargs,
+        )
+
+    result = pr_metadata.open_pull_request(meta, head_ref="card/unicode", repo_root=repo, runner=local_gh)
+    assert result.stdout == "Góp ý 日本語"
+
+
+def test_unicode_git_output_overrides_legacy_log_encoding(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    subject = "feat: café"
+    head = make_branch(repo, "card/unicode", {"unicode.txt": "fixture"}, message=subject)
+    git(repo, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+    path = write_board(tmp_path / "home", repo, presets={"verify": {"command": "true"}})
+    board = board_manifest.load(path)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/unicode",),
+        chain=(),
+        settings=_settings(tmp_path),
+    )
+    assert meta.title == subject
+    assert subject in meta.body
+    assert git(repo, "config", "i18n.logOutputEncoding").stdout.strip() == "ISO-8859-1"

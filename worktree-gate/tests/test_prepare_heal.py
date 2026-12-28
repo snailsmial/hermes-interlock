@@ -400,3 +400,30 @@ def test_prepare_cleans_created_branch_on_worktree_add_failure(
     assert "WORKTREE_CREATE_FAILED" in err
     assert not worktree_path(repo, "t_hookfail").exists()
     assert git(repo, "branch", "--list", "wt/t_hookfail").stdout.strip() == ""
+
+
+@pytest.mark.parametrize("legacy_encoding", [False, True])
+def test_unicode_git_output_prepare_twice_is_idempotent(
+    hermes_home: Path,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_encoding: bool,
+) -> None:
+    unicode_repo = repo.rename(repo.with_name("dự-án-日本語"))
+    write_manifest(hermes_home, unicode_repo)
+    if legacy_encoding:
+        # platform: emulate the Windows ANSI subprocess default on every CI OS.
+        monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+
+    assert cli.main(["prepare", "t_unicode", "--board", "demo"]) == 0
+    path = worktree_path(unicode_repo, "t_unicode")
+    assert (path / "README.md").read_text(encoding="utf-8") == "hello\n"
+    (path / "local.txt").write_text("keep me\n", encoding="utf-8")
+    before = head(path)
+    capsys.readouterr()
+
+    assert cli.main(["prepare", "t_unicode", "--board", "demo"]) == 0
+    assert "unchanged" in capsys.readouterr().out
+    assert (path / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert head(path) == before

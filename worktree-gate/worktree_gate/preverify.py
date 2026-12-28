@@ -375,6 +375,8 @@ def _git_head(repo: Path) -> str:
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
         )
@@ -390,6 +392,8 @@ def _git_dirty(repo: Path) -> bool:
             ["git", "-C", str(repo), "status", "--porcelain"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
         )

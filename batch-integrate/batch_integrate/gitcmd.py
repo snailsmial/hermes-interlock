@@ -24,6 +24,8 @@ def try_run(root: Path, *args: str) -> tuple[int, str]:
         ["git", "-C", str(root), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="strict",
         check=False,
         env=_env(),
     )
