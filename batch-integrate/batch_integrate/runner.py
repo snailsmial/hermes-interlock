@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import _platform, config
+from . import _platform, config, gitcmd
 from .errors import ContractError
 from .manifest import BoardManifest, Preset
 
@@ -85,15 +85,15 @@ def _filtered_env(env: Mapping[str, str] | None) -> dict[str, str]:
 def _git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     source = _filtered_env(env)
     source["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", "-C", str(root), *GIT_CONFIG, *args],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="strict",
         check=False,
         env=source,
     )
+
+    diagnostic_stdout = args[:1] == ("merge",) or args[:2] in {("worktree", "add"), ("worktree", "remove")}
+    return gitcmd.decode_output(proc, diagnostic_stdout=diagnostic_stdout)
 
 
 def _tail(text: str) -> str:

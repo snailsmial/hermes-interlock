@@ -95,17 +95,17 @@ def open_pull_request(
                 arguments,
                 cwd=str(repo_root or Path.cwd()),
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="strict",
                 check=False,
             )
         except FileNotFoundError as exc:
             raise ContractError("GH_FAILED", "gh CLI is not installed or not on PATH") from exc
-        if getattr(proc, "returncode", 0) != 0:
-            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
-            raise ContractError("GH_FAILED", detail or f"exit {proc.returncode}")
-        return proc
+        stdout = gitcmd.diagnostic_text(getattr(proc, "stdout", None))
+        stderr = gitcmd.diagnostic_text(getattr(proc, "stderr", None))
+        returncode = getattr(proc, "returncode", 0)
+        if returncode != 0:
+            detail = (stderr or stdout).strip()
+            raise ContractError("GH_FAILED", detail or f"exit {returncode}")
+        return subprocess.CompletedProcess(getattr(proc, "args", arguments), returncode, stdout, stderr)
     finally:
         Path(handle.name).unlink(missing_ok=True)
 

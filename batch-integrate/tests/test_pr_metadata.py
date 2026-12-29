@@ -292,3 +292,57 @@ def test_unicode_git_output_overrides_legacy_log_encoding(tmp_path: Path) -> Non
     assert meta.title == subject
     assert subject in meta.body
     assert git(repo, "config", "i18n.logOutputEncoding").stdout.strip() == "ISO-8859-1"
+
+
+def test_unicode_git_output_legacy_commit_without_encoding_fails_closed(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    parent = _head(repo, "main")
+    tree = git(repo, "rev-parse", f"{parent}^{{tree}}").stdout.strip()
+    raw = (
+        f"tree {tree}\nparent {parent}\nauthor Test <test@example.invalid> 1700000000 +0000\n"
+        "committer Test <test@example.invalid> 1700000000 +0000\n\n"
+    ).encode("ascii") + b"feat: caf\xe9\n"
+    created = (
+        subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw,
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+    with pytest.raises(ContractError) as exc:
+        pr_metadata.derive_title(board, head=created)
+    assert exc.value.code == "GIT_FAILED"
+    assert "UTF-8" in exc.value.detail
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_unicode_git_output_gh_diagnostics_are_lossy(tmp_path: Path, exit_code: int) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    meta = pr_metadata.build(board, head=_head(repo), branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+    calls = []
+
+    def local_gh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(args)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'url\\xe9'); "
+                f"sys.stderr.buffer.write(b'err\\xe9'); sys.exit({exit_code})",
+            ],
+            **kwargs,
+        )
+
+    if exit_code:
+        with pytest.raises(ContractError) as exc:
+            pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=local_gh)
+        assert exc.value.code == "GH_FAILED"
+        assert exc.value.detail == "err\ufffd"
+    else:
+        result = pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=local_gh)
+        assert result.stdout == "url\ufffd"
+        assert result.stderr == "err\ufffd"
+    assert len(calls) == 1

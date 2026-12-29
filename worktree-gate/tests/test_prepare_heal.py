@@ -427,3 +427,27 @@ def test_unicode_git_output_prepare_twice_is_idempotent(
     assert "unchanged" in capsys.readouterr().out
     assert (path / "local.txt").read_text(encoding="utf-8") == "keep me\n"
     assert head(path) == before
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_unicode_git_output_checkout_hook_with_legacy_bytes(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture, exit_code: int
+) -> None:
+    write_manifest(hermes_home, repo)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(
+        f"#!/bin/sh\nprintf '\\351chec\\n'\nprintf '\\351chec\\n' >&2\nexit {exit_code}\n", encoding="ascii"
+    )
+    hook.chmod(0o755)
+    rc = cli.main(["prepare", "t_legacy", "--board", "demo"])
+    captured = capsys.readouterr()
+    if exit_code:
+        assert rc != 0
+        assert "WORKTREE_CREATE_FAILED" in captured.err
+        assert not worktree_path(repo, "t_legacy").exists()
+        assert git(repo, "branch", "--list", "wt/t_legacy").stdout.strip() == ""
+    else:
+        assert rc == 0
+        assert worktree_path(repo, "t_legacy").is_dir()
+        assert cli.main(["prepare", "t_legacy", "--board", "demo"]) == 0
+        assert "unchanged" in capsys.readouterr().out
