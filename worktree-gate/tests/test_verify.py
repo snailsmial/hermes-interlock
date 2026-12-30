@@ -603,6 +603,18 @@ def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
     assert "RECEIPT_KEY_UNAVAILABLE" in capsys.readouterr().err
 
 
+def test_verify_writes_no_receipt_when_the_shell_cannot_start(monkeypatch, tmp_path, capsys):
+    _, state, _, _ = _setup_cli(monkeypatch, tmp_path)
+    broken = tmp_path / "broken-sh"
+    broken.write_text("", encoding="utf-8")
+    monkeypatch.setattr(_platform.PosixPlatform, "resolve_shell", lambda self, env=None: str(broken))
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "POSIX_SHELL_MISSING" in captured.err
+    assert list((state / "receipts").glob("*.json")) == []
+
+
 def test_verify_rejects_removed_functional_only_flag(monkeypatch, tmp_path, capsys):
     _setup_cli(monkeypatch, tmp_path)
     with pytest.raises(SystemExit) as exc:

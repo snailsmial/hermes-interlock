@@ -286,6 +286,96 @@ def test_windows_shell_resolution_refuses_cmd_and_reports_missing(
     assert backend.resolve_shell({"PATH": str(on_path.parent)}) == str(on_path)
 
 
+def _executable_shell(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("directory", ("System32", "Sysnative", "WindowsApps"))
+def test_windows_shell_rejects_wsl_bash_from_system_directories(tmp_path: Path, directory: str) -> None:
+    backend = _platform.WindowsPlatform()
+    wsl_bash = _executable_shell(tmp_path / directory / "bash.exe")
+    with pytest.raises(ContractError) as exc:
+        backend.resolve_shell({"PATH": str(wsl_bash.parent)})
+    assert exc.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as configured:
+        backend.resolve_shell({"PATH": "", "HERMES_GATE_SHELL": str(wsl_bash)})
+    assert configured.value.code == "POSIX_SHELL_MISSING"
+
+
+def test_windows_shell_prefers_git_install_root_over_path_and_wsl(tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    git_bash = _executable_shell(tmp_path / "gitroot" / "Git" / "bin" / "bash.exe")
+    wsl_bash = _executable_shell(tmp_path / "Windows" / "System32" / "bash.exe")
+    path_sh = _executable_shell(tmp_path / "pathbin" / "sh.exe")
+    env = {
+        "ProgramFiles": str(tmp_path / "gitroot"),
+        "PATH": os.pathsep.join([str(wsl_bash.parent), str(path_sh.parent)]),
+    }
+    assert backend.resolve_shell(env) == str(git_bash)
+
+
+def test_windows_shell_path_search_ignores_relative_entries_and_the_current_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    backend = _platform.WindowsPlatform()
+    checkout = tmp_path / "checkout"
+    _executable_shell(checkout / "sh.exe")
+    _executable_shell(checkout / "bin" / "sh.exe")
+    monkeypatch.chdir(checkout)
+    for path_value in ("", ".", "bin"):
+        with pytest.raises(ContractError) as exc:
+            backend.resolve_shell({"PATH": path_value})
+        assert exc.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as configured:
+        backend.resolve_shell({"PATH": ".", "HERMES_GATE_SHELL": "sh.exe"})
+    assert configured.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as relative:
+        backend.resolve_shell({"PATH": ".", "HERMES_GATE_SHELL": f".{os.sep}sh.exe"})
+    assert relative.value.code == "POSIX_SHELL_MISSING"
+
+
+def test_a_shell_that_cannot_start_is_a_named_contract_error_on_every_os(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    posix = _platform.PosixPlatform()
+    absent = tmp_path / "absent-sh"
+    monkeypatch.setattr(posix, "resolve_shell", lambda env=None: str(absent))
+    with pytest.raises(ContractError) as posix_exc:
+        posix.supervise(
+            "true",
+            cwd=tmp_path,
+            env={"PATH": os.environ.get("PATH", "")},
+            out_path=tmp_path / "posix-out.log",
+            err_path=tmp_path / "posix-err.log",
+            timeout=5,
+            grace_seconds=0.5,
+            max_capture_bytes=4096,
+        )
+    assert posix_exc.value.code == "POSIX_SHELL_MISSING"
+
+    job = _FakeJob()
+    monkeypatch.setattr(_platform, "_create_windows_job", lambda: job)
+    broken = tmp_path / "broken.exe"
+    broken.write_text("", encoding="utf-8")
+    monkeypatch.setenv("HERMES_GATE_SHELL", str(broken))
+    with pytest.raises(ContractError) as windows_exc:
+        _platform.WindowsPlatform().supervise(
+            "true",
+            cwd=tmp_path,
+            env={"PATH": os.environ.get("PATH", "")},
+            out_path=tmp_path / "win-out.log",
+            err_path=tmp_path / "win-err.log",
+            timeout=5,
+            grace_seconds=0.5,
+            max_capture_bytes=4096,
+        )
+    assert windows_exc.value.code == "POSIX_SHELL_MISSING"
+    assert job.closed is True
+
+
 def test_windows_supervision_drains_streams_and_kills_on_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
