@@ -96,6 +96,38 @@ def test_reviewer_shell_pipelines_with_redirects_are_allowed(host):
         assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
 
 
+def test_reviewer_cannot_write_with_redirect_ampersand_file(host):
+    """`>& file` writes a file; the read-only reviewer may not run it."""
+    root, ws, _ = host
+    pol = make_policy(host)
+    for command in (
+        f"echo x >& {root / 'role-guard.yaml'}",
+        "echo x >&src/app.py",
+        "git diff >& src/app.py",
+    ):
+        decision = pol.evaluate("terminal", {"command": command, "workdir": str(ws)}, "reviewer")
+        assert decision.blocked, command
+
+
+def test_operator_redirect_ampersand_to_control_file_is_control_write(host):
+    root, _, _ = host
+    pol = make_policy(host)
+    decision = pol.evaluate("terminal", {"command": f"echo x >& {root / 'role-guard.yaml'}"}, "default")
+    assert decision.code == "CONTROL_WRITE"
+
+
+def test_escaped_redirect_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("echo \\>& git push", "echo \\<& git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_redirect_does_not_hide_reviewer_commands(host):
+    pol = make_policy(host)
+    for command in ("echo \\>& rm -rf src", "echo \\>& make deploy"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked, command
+
+
 def test_gated_title(host):
     pol = make_policy(host)
     assert pol.evaluate("kanban_create", {"title": "Harvest: merge cards"}, "orchestrator").code == "TITLE_GATED"

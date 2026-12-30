@@ -21,6 +21,18 @@ def test_profile_name_resolves_like_the_host_sources():
     )
     assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes"}) == "default"
     assert PLUGIN.profile_name({}) == "default"
+    # Only a direct child of the profiles root is a profile home.
+    assert PLUGIN.profile_name({"HERMES_HOME": "/srv/profiles/ops"}) == "ops"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/srv/profiles/ops/.hermes"}) == "default"
+
+
+def test_legacy_worker_profiles_only_does_not_make_default_an_operator(host):
+    root, _, env = host
+    cfg = Config.from_mapping({"worker_profiles": ["builder"], "scratch_roots": [env["TMPDIR"]]})
+    assert not cfg.config_errors
+    assert cfg.operator_profiles == ()
+    pol = Policy(cfg, root=root, env=env)
+    assert pol.evaluate("read_file", {"path": str(root / "x")}, "default").code == "UNMAPPED_PROFILE"
 
 
 def test_roles_only_config_does_not_make_default_an_operator(tmp_path):

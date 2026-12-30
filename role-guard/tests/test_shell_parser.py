@@ -29,6 +29,23 @@ def test_redirect_ampersand_does_not_split_segments():
 def test_fd_duplication_is_not_a_write():
     assert redirect_targets("pytest -q 2>&1") == []
     assert redirect_targets("cmd >&2") == []
+    assert redirect_targets("cmd >&1") == []
+    assert redirect_targets("cmd 2>&-") == []
+    assert redirect_targets("cmd 3>&1-") == []
+
+
+def test_redirect_ampersand_to_a_word_is_a_write():
+    """`>& word` is `&> word`; only digits/`-` after `>&` are fd duplication."""
+    assert redirect_targets("echo x >& out.txt") == ["out.txt"]
+    assert redirect_targets("echo x >&out.txt") == ["out.txt"]
+    assert redirect_targets("git diff >& src/app.py") == ["src/app.py"]
+    assert redirect_targets("echo x >&2x") == ["2x"]
+
+
+def test_escaped_redirect_operator_does_not_hide_the_next_command():
+    """An escaped `>`/`<` is a plain word, so the `&` is a background separator."""
+    assert segments("echo \\>& git push") == ["echo \\>", "git push"]
+    assert segments("echo \\<& git push") == ["echo \\<", "git push"]
 
 
 def test_null_sinks_are_not_writes():

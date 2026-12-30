@@ -27,6 +27,7 @@ __all__ = [
 ]
 
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero", "/dev/zero "})
+_FD_DUP = re.compile(r"-|[0-9]+-?")
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
 _COPY = frozenset({"cp", "mv", "install", "ln", "rsync", "tee", "truncate", "dd"})
@@ -63,11 +64,19 @@ def strip_comments(text: str) -> str:
 
 
 def segments(text: str) -> list[str]:
-    """Split a command line into simple commands on unquoted separators."""
+    """Split a command line into simple commands on unquoted separators.
+
+    An unescaped, unquoted ``>``/``<`` immediately before ``&`` marks a redirect
+    (``2>&1``, ``>&2``, ``&>file``), so that ``&`` does not split. An escaped or
+    quoted operator is a plain argument, so the ``&`` is a separator: ``echo \\>&
+    git push`` still runs ``git push``.
+    """
     clean = strip_comments(text)
     parts: list[str] = []
     buf: list[str] = []
     quote = ""
+    escaped = False
+    redirect_before = False
     i = 0
     while i < len(clean):
         ch = clean[i]
@@ -77,26 +86,41 @@ def segments(text: str) -> list[str]:
                 quote = ""
             i += 1
             continue
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            redirect_before = False
+            i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            redirect_before = False
+            i += 1
+            continue
         if ch in "\"'":
             quote = ch
             buf.append(ch)
+            redirect_before = False
             i += 1
             continue
         if ch in "\n;|":
             parts.append("".join(buf))
             buf = []
+            redirect_before = False
             i += 1
             continue
         if ch == "&":
-            previous = clean[i - 1] if i > 0 else ""
             following = clean[i + 1] if i + 1 < len(clean) else ""
-            if previous not in "><" and following != ">":
+            if not redirect_before and following != ">":
                 parts.append("".join(buf))
                 buf = []
             else:
                 buf.append(ch)
+            redirect_before = False
             i += 1
             continue
+        redirect_before = ch in "<>"
         buf.append(ch)
         i += 1
     parts.append("".join(buf))
@@ -198,11 +222,15 @@ def redirect_targets(segment: str) -> list[str]:
         if j < n and segment[j] == ">":
             j += 1
         if j < n and segment[j] == "&":
-            # >&2, >&1, 2>&1 (already consumed by the '>' branch): fd dup.
+            # `>&2`, `2>&1` and `2>&-` duplicate/close an fd; any other word after
+            # `>&` (`>& file`, `>&2x`) is bash's shorthand for `&>file`: a file write.
             j += 1
-            while j < n and (segment[j].isdigit() or segment[j] == "-"):
+            while j < n and segment[j] in " \t":
                 j += 1
-            i = j
+            word, end = _read_target(segment, j)
+            if word and not _FD_DUP.fullmatch(word) and word not in _NULL_SINKS:
+                targets.append(word)
+            i = max(end, j)
             continue
         if j < n and segment[j] == "|":
             j += 1

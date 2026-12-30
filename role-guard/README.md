@@ -66,11 +66,13 @@ relative `workdir` is caught only through the workspace boundary, so keep
 
 A profile that is neither in `operator_profiles` nor mapped to a role is denied
 with `UNMAPPED_PROFILE` (fail closed, unaffected by the kill switch). The active
-profile is resolved as `HERMES_PROFILE_NAME`, then `HERMES_PROFILE`, then the
-`profiles/<name>` segment of `HERMES_HOME`, then `default`; a `hermes -p <name>`
-session therefore resolves to `<name>` even when `HERMES_PROFILE` is unset.
-Omitting `operator_profiles` gives no profile the operator exemption (the
-compiled tuple is empty). A config with neither `roles` nor the deprecated
+profile is resolved as `HERMES_PROFILE_NAME`, then `HERMES_PROFILE`, then a
+trailing `profiles/<name>` path of `HERMES_HOME`, then `default`; a
+`hermes -p <name>` session therefore resolves to `<name>` even when
+`HERMES_PROFILE` is unset. Omitting `operator_profiles` gives no profile the
+operator exemption (the compiled tuple is empty) in both `roles` and legacy
+`worker_profiles` configs, so `default` is `UNMAPPED_PROFILE` rather than an
+operator. A config with neither `roles` nor the deprecated
 `worker_profiles` / `operator_profiles` keys is a `CONFIG_INVALID` block on
 every tool call rather than an open gate.
 

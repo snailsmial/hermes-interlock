@@ -46,7 +46,12 @@ loop in [How to re-verify](#how-to-re-verify).
 - Fail closed at load: neither `roles` nor the legacy keys is `CONFIG_INVALID`,
   and it blocks on the first tool call before the kill switch. A profile mapped
   to no role is `UNMAPPED_PROFILE`, also unkillable. `role_overrides` may only
-  tighten; a widening override is `OVERRIDE_WIDENS` at load.
+  tighten; a widening override is `OVERRIDE_WIDENS` at load. The active profile
+  resolves `HERMES_PROFILE_NAME`, then `HERMES_PROFILE`, then a trailing
+  `profiles/<name>` path of `HERMES_HOME` (so `hermes -p <name>` resolves to
+  `<name>`), then `default`. Omitting `operator_profiles` grants the operator
+  exemption to no profile, in both `roles` and legacy configs, so `default` is
+  `UNMAPPED_PROFILE` unless listed.
 - Control patterns are anchored to the host root *and* one profile home
   (`{hermes_root}(?:/profiles/[^/]+)?`), so host-installed `plugins/`,
   `config.yaml`, `SOUL.md` and `bin/` stay protected while a builder can still
@@ -68,7 +73,12 @@ loop in [How to re-verify](#how-to-re-verify).
   `sh -c`, scripts and env indirection can avoid the parser). Gate binaries keep
   access.
 - `policy.py` is the rule engine, `shell_parser.py` the quote-aware shell
-  reader, `preverify`-independent: nothing here talks to the board.
+  reader, `preverify`-independent: nothing here talks to the board. Redirect
+  `&` forms (`2>&1`, `>&2`, `&>file`) stay one command; `>& <file>` (any word
+  that is not an fd number or `-`) is a file write, and an escaped `\>`/`\<`
+  does not hide the following command. Reviewer defaults ship
+  `hermes: [verify, collect, review-run]` so `hermes gate verify` (and the
+  `hermes-gate` binary) matches the shipped allowlist.
 
 ## `worktree-gate` — implemented (M2 done)
 
