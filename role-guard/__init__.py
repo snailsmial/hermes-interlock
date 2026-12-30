@@ -54,7 +54,17 @@ _announced: set[str] = set()
 
 def profile_name(env: Mapping[str, str] | None = None) -> str:
     source = os.environ if env is None else env
-    return (source.get("HERMES_PROFILE") or "default").strip() or "default"
+    for key in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        value = str(source.get(key) or "").strip()
+        if value:
+            return value
+    home = str(source.get("HERMES_HOME") or "").strip()
+    if home:
+        parts = Path(home).expanduser().parts
+        for index, part in enumerate(parts[:-1]):
+            if part == "profiles" and parts[index + 1] not in ("", ".", ".."):
+                return parts[index + 1]
+    return "default"
 
 
 def _shared_path(ctx: Any, settings: Mapping[str, Any]) -> Path | None:

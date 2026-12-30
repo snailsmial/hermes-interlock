@@ -35,8 +35,9 @@ Modes are enforced by the host policy, not by this file.
 
 - `builder` edits code and tests in its own worktree, and **never push** and
   never merge. The branch head plus the verify output is the handoff.
-- `reviewer` reads and runs the verify command; a defect report names severity,
-  location and fix.
+- `reviewer` reads the diff and runs only verification commands its role
+  allowlist permits (for example `hermes gate verify`); a defect report names
+  severity, location and fix.
 - `orchestrator` plans and triages cards; it does not edit code.
 - `scout` reads outside the repository and reports findings with a source and an
   exact quote.

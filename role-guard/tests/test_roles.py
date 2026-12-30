@@ -9,6 +9,37 @@ from roleguard_support import LEGACY_KEYS, PLUGIN, ROLE_CONFIG, FakeCtx, make_po
 # ------------------------------------------------------------------ role lookup
 
 
+def test_profile_name_resolves_like_the_host_sources():
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x"}) == "x"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x/"}) == "x"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x", "HERMES_PROFILE": "y"}) == "y"
+    assert (
+        PLUGIN.profile_name(
+            {"HERMES_HOME": "/home/u/.hermes/profiles/x", "HERMES_PROFILE": "y", "HERMES_PROFILE_NAME": "z"}
+        )
+        == "z"
+    )
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes"}) == "default"
+    assert PLUGIN.profile_name({}) == "default"
+
+
+def test_roles_only_config_does_not_make_default_an_operator(tmp_path):
+    cfg = Config.from_mapping({"roles": {"builder": {"profiles": ["builder"], "mode": "rw"}}})
+    assert cfg.operator_profiles == ()
+    pol = Policy(
+        cfg,
+        root=tmp_path,
+        env={"HERMES_KANBAN_WORKSPACE": str(tmp_path), "TMPDIR": str(tmp_path / "tmp")},
+    )
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "default").code == "UNMAPPED_PROFILE"
+
+
+def test_roles_with_operator_profiles_do_not_warn_that_the_exemption_is_ignored(host):
+    pol = make_role_policy(host)
+    assert not any("operator_profiles" in message for message in pol.config.config_warnings)
+    assert pol.is_operator("default")
+
+
 def test_roles_come_from_config(host):
     pol = make_role_policy(host)
     assert pol.role_of("orchestrator").name == "orchestrator"

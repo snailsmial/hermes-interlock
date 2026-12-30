@@ -78,6 +78,24 @@ def test_reviewer_runner_allowlist(host):
     assert pol.evaluate("terminal", {"command": "git commit -m x"}, "reviewer").code == "RUNNER_DENIED"
 
 
+def test_reviewer_default_allowlist_allows_hermes_gate_review_commands(host):
+    pol = make_policy(host)
+    for binary in ("hermes gate", "hermes-gate"):
+        for sub in ("verify", "collect", "review-run"):
+            command = f"{binary} {sub} t1"
+            assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
+        assert pol.evaluate("terminal", {"command": f"{binary} keygen"}, "reviewer").code == "RUNNER_DENIED"
+        assert pol.evaluate("terminal", {"command": f"{binary} approve-merge t1"}, "reviewer").code == (
+            "OPERATOR_ACTION"
+        )
+
+
+def test_reviewer_shell_pipelines_with_redirects_are_allowed(host):
+    pol = make_policy(host)
+    for command in ("git status 2>&1", "ls 2>&1 | head"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
+
+
 def test_gated_title(host):
     pol = make_policy(host)
     assert pol.evaluate("kanban_create", {"title": "Harvest: merge cards"}, "orchestrator").code == "TITLE_GATED"

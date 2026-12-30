@@ -21,6 +21,7 @@ provides_hooks:
 python_dependencies:
   - "PyYAML>=6.0,<7"
 optional_env:
+  - HERMES_PROFILE_NAME
   - HERMES_PROFILE
   - HERMES_KANBAN_WORKSPACE
 
@@ -141,7 +142,7 @@ config_schema:
     default:
       hermes-gate: ["verify", "collect", "review-run"]
       worktree_gate: ["verify", "collect", "review-run"]
-      hermes: ["gate"]
+      hermes: ["verify", "collect", "review-run"]
       verify-preset: ["*"]
       review-run: ["*"]
     description: "Legacy default for the built-in reviewer role (new configs use roles.<role>.allowed_runners)."

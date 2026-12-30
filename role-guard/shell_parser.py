@@ -82,9 +82,19 @@ def segments(text: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
-        if ch in "\n;&|":
+        if ch in "\n;|":
             parts.append("".join(buf))
             buf = []
+            i += 1
+            continue
+        if ch == "&":
+            previous = clean[i - 1] if i > 0 else ""
+            following = clean[i + 1] if i + 1 < len(clean) else ""
+            if previous not in "><" and following != ">":
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
             i += 1
             continue
         buf.append(ch)

@@ -271,7 +271,7 @@ class Config:
     strict_config: bool = False
     # Deprecated: compiled into LEGACY_ROLES / an implicit worker role.
     worker_profiles: tuple[str, ...] = ("orchestrator", "scout", "builder", "reviewer")
-    operator_profiles: tuple[str, ...] = ("default",)
+    operator_profiles: tuple[str, ...] = ()
     orchestrator_write_globs: tuple[str, ...] = (".planning/**",)
     scratch_roots: tuple[str, ...] = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
     always_control_patterns: tuple[str, ...] = DEFAULT_ALWAYS_CONTROL
@@ -292,7 +292,7 @@ class Config:
         default_factory=lambda: {
             "hermes-gate": ("verify", "collect", "review-run"),
             "worktree_gate": ("verify", "collect", "review-run"),
-            "hermes": ("gate",),
+            "hermes": ("verify", "collect", "review-run"),
             "verify-preset": ("*",),
             "review-run": ("*",),
         }
@@ -385,10 +385,10 @@ class Config:
         roles: dict[str, Role] = {}
         if isinstance(roles_raw, Mapping) and roles_raw:
             roles = self._compile_roles(roles_raw, errors)
-            if legacy_keys:
+            if "worker_profiles" in legacy_keys:
                 warnings.append(
-                    f"{legacy_keys} are ignored because a roles block is present; without a role those profiles "
-                    "are now UNMAPPED_PROFILE (denied). Delete the legacy keys once every profile has a role."
+                    "worker_profiles is ignored because a roles block is present; without a role those profiles "
+                    "are now UNMAPPED_PROFILE (denied). Delete worker_profiles once every profile has a role."
                 )
         elif roles_raw is None or (isinstance(roles_raw, Mapping) and not roles_raw):
             if legacy_keys:

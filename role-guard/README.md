@@ -35,7 +35,7 @@ roles:
     mode: readonly
     allowed_runners:
       hermes-gate: ["verify", "collect", "review-run"]
-      hermes: ["gate"]
+      hermes: ["verify", "collect", "review-run"]
 operator_profiles: ["<your operator profile>"]
 role_overrides:
   claude-code: {mode: readonly}     # tightening only
@@ -65,9 +65,14 @@ relative `workdir` is caught only through the workspace boundary, so keep
 `worktree_boundary: true` for docs roles.
 
 A profile that is neither in `operator_profiles` nor mapped to a role is denied
-with `UNMAPPED_PROFILE` (fail closed, unaffected by the kill switch). A config
-with neither `roles` nor the deprecated `worker_profiles` / `operator_profiles`
-keys is a `CONFIG_INVALID` block on every tool call rather than an open gate.
+with `UNMAPPED_PROFILE` (fail closed, unaffected by the kill switch). The active
+profile is resolved as `HERMES_PROFILE_NAME`, then `HERMES_PROFILE`, then the
+`profiles/<name>` segment of `HERMES_HOME`, then `default`; a `hermes -p <name>`
+session therefore resolves to `<name>` even when `HERMES_PROFILE` is unset.
+Omitting `operator_profiles` gives no profile the operator exemption (the
+compiled tuple is empty). A config with neither `roles` nor the deprecated
+`worker_profiles` / `operator_profiles` keys is a `CONFIG_INVALID` block on
+every tool call rather than an open gate.
 
 `role_overrides` may only tighten: a `mode` wider than the role's, or
 `allow_push: true` when the role does not allow pushing, is rejected at load
@@ -76,8 +81,10 @@ keys is a `CONFIG_INVALID` block on every tool call rather than an open gate.
 `unmapped_profile_policy` defaults to `deny`. `warn` also denies — it only adds a
 load-time warning — and `legacy` is the deprecated `rw` implicit-worker fallback.
 
-Setting both a `roles` block and the legacy keys drops the legacy mapping with a
-warning: profiles that were only listed there become `UNMAPPED_PROFILE` (denied).
+Setting `worker_profiles` next to a `roles` block ignores `worker_profiles` with
+a warning: profiles that were only listed there become `UNMAPPED_PROFILE`
+(denied). `operator_profiles` still applies alongside `roles` without a
+warning.
 
 ## Fail-closed loading
 

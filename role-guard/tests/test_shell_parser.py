@@ -19,6 +19,13 @@ def test_segments_split_on_unquoted_separators():
     assert segments("git add . && git commit -m 'a;b'") == ["git add .", "git commit -m 'a;b'"]
 
 
+def test_redirect_ampersand_does_not_split_segments():
+    assert segments("git status 2>&1") == ["git status 2>&1"]
+    assert segments("ls 2>&1 | head") == ["ls 2>&1", "head"]
+    assert segments("cmd >&2") == ["cmd >&2"]
+    assert segments("cmd &> combined.log") == ["cmd &> combined.log"]
+
+
 def test_fd_duplication_is_not_a_write():
     assert redirect_targets("pytest -q 2>&1") == []
     assert redirect_targets("cmd >&2") == []

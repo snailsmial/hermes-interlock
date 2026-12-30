@@ -29,7 +29,7 @@ LEGACY_KEYS: dict[str, Any] = {
 REVIEWER_RUNNERS: dict[str, list[str]] = {
     "hermes-gate": ["verify", "collect", "review-run"],
     "worktree_gate": ["verify", "collect", "review-run"],
-    "hermes": ["gate"],
+    "hermes": ["verify", "collect", "review-run"],
     "verify-preset": ["*"],
     "review-run": ["*"],
 }
