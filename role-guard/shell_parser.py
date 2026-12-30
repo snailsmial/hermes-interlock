@@ -22,20 +22,122 @@ __all__ = [
     "sed_inplace",
     "copy_destination",
     "write_targets",
+    "recursive_delete_targets",
     "env_mutations",
     "commands",
+    "strip_wrappers",
+    "normalize_binary",
+    "find_mutates",
+    "sed_script_writes",
 ]
 
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero", "/dev/zero "})
 _FD_DUP = re.compile(r"-|[0-9]+-?")
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 _COPY = frozenset({"cp", "mv", "install", "ln", "rsync", "tee", "truncate", "dd"})
 _SED = frozenset({"sed", "gsed"})
 _ENV_BUILTINS = frozenset({"export", "unset", "env", "setenv"})
+_DELETE = frozenset({"rm", "rmdir", "unlink"})
+_SHELL_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "fi", "for", "do", "done", "while", "until", "case", "esac", "select", "in"}
+)
+_TRAILING_KEYWORDS = frozenset({"fi", "done", "esac", "then", "do"})
+_PUNCTUATION = frozenset({"(", ")", "{", "}", "!", ";;", "&", "|", "&&", "||"})
+_WRAPPERS = frozenset({"env", "command", "time", "exec", "nohup", "builtin", "sudo", "doas", "nice"})
+_WRAPPER_VALUE_OPTIONS = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-p", "-r", "-t", "-U", "-h"}),
+    "doas": frozenset({"-u", "-C"}),
+    "nice": frozenset({"-n"}),
+    "exec": frozenset({"-a"}),
+    "command": frozenset(),
+    "nohup": frozenset(),
+    "builtin": frozenset(),
+}
+_COPY_VALUE_OPTIONS = {
+    "cp": frozenset({"-S", "--suffix"}),
+    "mv": frozenset({"-S", "--suffix"}),
+    "install": frozenset({"-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"}),
+    "ln": frozenset({"-S", "--suffix"}),
+    "rsync": frozenset({"-e", "--rsh", "--exclude", "--include", "--exclude-from", "--files-from"}),
+    "truncate": frozenset({"-s", "--size", "-r", "--reference"}),
+}
 
 
-_WORD_START_SEPARATORS = frozenset(" \t\n;&|(")
+def _heredoc_spec(text: str, index: int) -> tuple[str, bool, int] | None:
+    """Parse ``<<[-]WORD`` at ``index`` into ``(delimiter, strip_tabs, end)``."""
+    if not text.startswith("<<", index) or text.startswith("<<<", index):
+        return None
+    j = index + 2
+    strip_tabs = False
+    if j < len(text) and text[j] == "-":
+        strip_tabs = True
+        j += 1
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j >= len(text):
+        return None
+    buf: list[str] = []
+    quote = ""
+    while j < len(text):
+        ch = text[j]
+        if quote:
+            if quote == '"' and ch == "\\" and j + 1 < len(text):
+                buf.append(text[j + 1])
+                j += 2
+                continue
+            if ch == quote:
+                quote = ""
+                j += 1
+                continue
+            buf.append(ch)
+            j += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < len(text):
+            buf.append(text[j + 1])
+            j += 2
+            continue
+        if ch in " \t\n;&|()<>":
+            break
+        buf.append(ch)
+        j += 1
+    delimiter = "".join(buf)
+    if not delimiter:
+        return None
+    return delimiter, strip_tabs, j
+
+
+def _skip_heredoc_bodies(text: str, position: int, pending: list[tuple[str, bool]]) -> int:
+    """Return the index just after the bodies and terminators of ``pending``."""
+    for delimiter, strip_tabs in pending:
+        while position < len(text):
+            newline = text.find("\n", position)
+            end = len(text) if newline == -1 else newline
+            line = text[position:end]
+            comparison = line.lstrip("\t") if strip_tabs else line
+            position = len(text) if newline == -1 else newline + 1
+            if comparison == delimiter:
+                break
+    return position
+
+
+def _escaped_pair(text: str, index: int, quote: str) -> bool:
+    """True when text[index] opens an escape sequence inside a quoting context."""
+    ch = text[index]
+    if ch != "\\" or index + 1 >= len(text):
+        return False
+    following = text[index + 1]
+    if quote == "'":
+        return False
+    if quote == '"':
+        return following in ('"', "\\", "$", "`", "\n")
+    return following in " \t\n;&|<>()`\"'\\(){}"
 
 
 def strip_comments(text: str) -> str:
@@ -45,6 +147,7 @@ def strip_comments(text: str) -> str:
     quote_escapes = False
     word_start = True
     dollar_run = 0
+    pending: list[tuple[str, bool]] = []
     i = 0
     n = len(text)
     while i < n:
@@ -91,6 +194,27 @@ def strip_comments(text: str) -> str:
             dollar_run = 0
             i += 1
             continue
+        if ch == "<" and i + 1 < n and text[i + 1] == "<":
+            spec = _heredoc_spec(text, i)
+            if spec is not None:
+                delimiter, strip_tabs, end = spec
+                out.append(text[i:end])
+                pending.append((delimiter, strip_tabs))
+                word_start = False
+                dollar_run = 0
+                i = end
+                continue
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            if pending:
+                end = _skip_heredoc_bodies(text, i, pending)
+                out.append(text[i:end])
+                pending.clear()
+                i = end
+            word_start = True
+            dollar_run = 0
+            continue
         if ch == "#" and word_start:
             while i < n and text[i] != "\n":
                 i += 1
@@ -102,13 +226,17 @@ def strip_comments(text: str) -> str:
     return "".join(out)
 
 
+_WORD_START_SEPARATORS = frozenset(" \t\n;&|(")
+
+
 def segments(text: str) -> list[str]:
     """Split a command line into simple commands on unquoted separators.
 
     An unescaped, unquoted ``>``/``<`` immediately before ``&`` marks a redirect
     (``2>&1``, ``>&2``, ``&>file``), so that ``&`` does not split. An escaped or
     quoted operator is a plain argument, so the ``&`` is a separator: ``echo \\>&
-    git push`` still runs ``git push``.
+    git push`` still runs ``git push``. Heredoc bodies are data, never parsed as
+    shell syntax.
     """
     clean = strip_comments(text)
     parts: list[str] = []
@@ -118,6 +246,7 @@ def segments(text: str) -> list[str]:
     escaped = False
     redirect_before = False
     dollar_run = 0
+    pending: list[tuple[str, bool]] = []
     i = 0
     while i < len(clean):
         ch = clean[i]
@@ -163,12 +292,26 @@ def segments(text: str) -> list[str]:
             dollar_run = 0
             i += 1
             continue
+        if ch == "<" and i + 1 < len(clean) and clean[i + 1] == "<":
+            spec = _heredoc_spec(clean, i)
+            if spec is not None:
+                delimiter, strip_tabs, end = spec
+                buf.append(clean[i:end])
+                pending.append((delimiter, strip_tabs))
+                redirect_before = False
+                dollar_run = 0
+                i = end
+                continue
         if ch in "\n;|":
             parts.append("".join(buf))
             buf = []
             redirect_before = False
             dollar_run = 0
-            i += 1
+            if ch == "\n" and pending:
+                i = _skip_heredoc_bodies(clean, i + 1, pending)
+                pending.clear()
+            else:
+                i += 1
             continue
         if ch == "&":
             following = clean[i + 1] if i + 1 < len(clean) else ""
@@ -195,6 +338,84 @@ def argv(segment: str) -> list[str]:
         return shlex.split(segment, comments=False, posix=True)
     except ValueError:
         return segment.split()
+
+
+def normalize_binary(token: str) -> str:
+    """Basename of an argv[0], with a Windows ``.exe`` suffix removed."""
+    name = os.path.basename(token.replace("\\", "/"))
+    if name.lower().endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _strip_outer_parens(argv: list[str]) -> None:
+    while argv:
+        changed = False
+        first = argv[0]
+        while first.startswith("("):
+            changed = True
+            first = first[1:]
+            if first:
+                argv[0] = first
+            else:
+                argv.pop(0)
+                break
+        if not argv:
+            return
+        last = argv[-1]
+        while last.endswith(")"):
+            changed = True
+            last = last[:-1]
+            if last:
+                argv[-1] = last
+            else:
+                argv.pop()
+                break
+        if not changed:
+            return
+
+
+def strip_wrappers(tokens: list[str] | tuple[str, ...]) -> list[str]:
+    """Strip assignments, shell keywords, grouping and wrappers from one argv."""
+    argv_list = list(tokens)
+    while argv_list:
+        _strip_outer_parens(argv_list)
+        if not argv_list:
+            break
+        if argv_list[0] in _PUNCTUATION:
+            argv_list.pop(0)
+            continue
+        if argv_list[-1] in _PUNCTUATION or argv_list[-1] in _TRAILING_KEYWORDS:
+            argv_list.pop()
+            continue
+        if argv_list[0] in _SHELL_KEYWORDS:
+            argv_list.pop(0)
+            continue
+        while argv_list and _ASSIGN.match(argv_list[0]):
+            argv_list.pop(0)
+        if not argv_list:
+            break
+        name = normalize_binary(argv_list[0])
+        if name not in _WRAPPERS:
+            break
+        argv_list.pop(0)
+        value_options = _WRAPPER_VALUE_OPTIONS.get(name, frozenset())
+        while argv_list:
+            token = argv_list[0]
+            if token == "--":
+                argv_list.pop(0)
+                break
+            if token in value_options:
+                argv_list = argv_list[2:]
+                continue
+            if name in {"env", "sudo", "doas"} and _ASSIGN.match(token):
+                argv_list.pop(0)
+                continue
+            if token.startswith("-") and token != "-":
+                argv_list.pop(0)
+                continue
+            break
+    return argv_list
 
 
 def _literal_argv(segment: str) -> list[str]:
@@ -239,23 +460,51 @@ def _literal_argv(segment: str) -> list[str]:
 
 def _read_target(text: str, start: int) -> tuple[str, int]:
     quote = ""
+    quote_escapes = False
+    dollar_run = 0
     buf: list[str] = []
     i = start
     while i < len(text):
         ch = text[i]
         if quote:
-            buf.append(ch)
+            if quote_escapes and ch == "\\" and i + 1 < len(text):
+                following = text[i + 1]
+                if following in (quote, "\\"):
+                    buf.append(following)
+                else:
+                    buf.append(ch)
+                    buf.append(following)
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
+                quote_escapes = False
+                i += 1
+                continue
+            buf.append(ch)
             i += 1
+            continue
+        if ch == "\\" and i + 1 < len(text):
+            following = text[i + 1]
+            if following in " \t\n;&|<>()`\"'\\":
+                buf.append(following)
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+            quote_escapes = False
+            dollar_run = 0
             continue
         if ch in "\"'":
             quote = ch
+            quote_escapes = ch == '"' or (ch == "'" and dollar_run % 2 == 1)
+            dollar_run = 0
             i += 1
             continue
         if ch in " \t\n;&|<>()`":
             break
         buf.append(ch)
+        dollar_run = dollar_run + 1 if ch == "$" else 0
         i += 1
     return "".join(buf), i
 
@@ -286,21 +535,38 @@ def redirect_targets(segment: str) -> list[str]:
     targets: list[str] = []
     i = 0
     quote = ""
+    quote_escapes = False
+    dollar_run = 0
     n = len(segment)
     while i < n:
         ch = segment[i]
         if quote:
+            if quote_escapes and ch == "\\" and i + 1 < n:
+                if segment[i + 1] in (quote, "\\", "$", "`"):
+                    i += 2
+                else:
+                    i += 1
+                continue
             if ch == quote:
                 quote = ""
+                quote_escapes = False
             i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            dollar_run = 0
             continue
         if ch in "\"'":
             quote = ch
+            quote_escapes = ch == '"' or (ch == "'" and dollar_run % 2 == 1)
+            dollar_run = 0
             i += 1
             continue
         if ch != ">":
+            dollar_run = dollar_run + 1 if ch == "$" else 0
             i += 1
             continue
+        dollar_run = 0
         j = i + 1
         if j < n and segment[j] == ">":
             j += 1
@@ -329,7 +595,7 @@ def redirect_targets(segment: str) -> list[str]:
 
 def sed_inplace(tokens: list[str]) -> bool:
     """True when a sed invocation edits in place."""
-    if not tokens or os.path.basename(tokens[0]) not in _SED:
+    if not tokens or normalize_binary(tokens[0]) not in _SED:
         return False
     for token in tokens[1:]:
         if token == "--":
@@ -343,11 +609,198 @@ def sed_inplace(tokens: list[str]) -> bool:
     return False
 
 
+def _sed_operands(tokens: list[str]) -> tuple[list[str], list[str]]:
+    rest = tokens[1:]
+    scripts: list[str] = []
+    positionals: list[str] = []
+    has_script_option = False
+    i = 0
+    while i < len(rest):
+        token = rest[i]
+        if token == "--":
+            positionals.extend(rest[i + 1 :])
+            break
+        if token in ("-e", "--expression", "-f", "--file"):
+            has_script_option = True
+            if i + 1 < len(rest) and token in ("-e", "--expression"):
+                scripts.append(rest[i + 1])
+            i += 2
+            continue
+        if token.startswith("--expression="):
+            has_script_option = True
+            scripts.append(token.split("=", 1)[1])
+            i += 1
+            continue
+        if token.startswith("--file="):
+            has_script_option = True
+            i += 1
+            continue
+        if token.startswith("-e") and not token.startswith("--") and len(token) > 2:
+            has_script_option = True
+            scripts.append(token[2:])
+            i += 1
+            continue
+        if token.startswith("-f") and not token.startswith("--") and len(token) > 2:
+            has_script_option = True
+            i += 1
+            continue
+        if token in ("-i", "--in-place") or token.startswith("-i") or token.startswith("--in-place"):
+            i += 1
+            continue
+        if token.startswith("-") and token != "-":
+            i += 1
+            continue
+        positionals.append(token)
+        i += 1
+    if not has_script_option and positionals:
+        scripts.append(positionals[0])
+        files = positionals[1:]
+    else:
+        files = positionals
+    return scripts, [item for item in files if item]
+
+
+def _sed_script_writes(script: str) -> bool:
+    i = 0
+    n = len(script)
+    while i < n:
+        while i < n and script[i] in " \t\n;":
+            i += 1
+        if i >= n:
+            break
+        while i < n:
+            while i < n and script[i] in " \t":
+                i += 1
+            if i < n and script[i].isdigit():
+                while i < n and (script[i].isdigit() or script[i] == "~"):
+                    i += 1
+            elif i < n and script[i] == "$":
+                i += 1
+            elif i < n and script[i] in "/\\":
+                delimiter = script[i]
+                if delimiter == "\\" and i + 1 < n:
+                    delimiter = script[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                while i < n:
+                    if script[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if script[i] == delimiter:
+                        i += 1
+                        break
+                    i += 1
+            else:
+                break
+            if i < n and script[i] in ",+~":
+                i += 1
+                continue
+            break
+        while i < n and script[i] in " \t":
+            i += 1
+        if i < n and script[i] == "!":
+            i += 1
+            while i < n and script[i] in " \t":
+                i += 1
+        if i >= n:
+            break
+        command = script[i]
+        if command in "wWeE":
+            return True
+        if command == "s":
+            if i + 1 >= n:
+                i += 1
+                continue
+            delimiter = script[i + 1]
+            j = i + 2
+            found = 0
+            while j < n and found < 2:
+                ch = script[j]
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == delimiter:
+                    found += 1
+                    j += 1
+                    continue
+                if ch == "\n":
+                    break
+                j += 1
+            while j < n and script[j] not in "\n;":
+                if script[j] in "wWeE":
+                    return True
+                j += 1
+            i = j + 1
+            continue
+        if command in "aic":
+            newline = script.find("\n", i)
+            i = n if newline == -1 else newline + 1
+            continue
+        if command in "{}":
+            i += 1
+            continue
+        while i < n and script[i] not in "\n;":
+            i += 1
+        i += 1
+    return False
+
+
+def sed_script_writes(tokens: list[str]) -> bool:
+    """True when any sed script runs ``w``/``W``/``e``/``E`` or ``s///w``."""
+    if not tokens or normalize_binary(tokens[0]) not in _SED:
+        return False
+    scripts, _files = _sed_operands(tokens)
+    return any(_sed_script_writes(script) for script in scripts)
+
+
+def find_mutates(tokens: list[str]) -> bool:
+    """True when ``find`` carries an action that deletes, executes or writes a file."""
+    if not tokens or normalize_binary(tokens[0]) != "find":
+        return False
+    for token in tokens[1:]:
+        if token in {"-delete", "-fls"}:
+            return True
+        if token.startswith(("-fprint", "-exec", "-ok")):
+            return True
+    return False
+
+
+def _non_option_operands(rest: list[str], value_options: frozenset[str] = frozenset()) -> list[str]:
+    operands: list[str] = []
+    i = 0
+    after_separator = False
+    while i < len(rest):
+        token = rest[i]
+        if after_separator:
+            operands.append(token)
+            i += 1
+            continue
+        if token == "--":
+            after_separator = True
+            i += 1
+            continue
+        if token in value_options:
+            i += 2
+            continue
+        if token.startswith("-") and token != "-":
+            i += 1
+            continue
+        operands.append(token)
+        i += 1
+    return operands
+
+
 def copy_destination(tokens: list[str]) -> list[str]:
-    """Destination operands of cp/mv/install/ln/rsync/tee (honours -t/--target-directory)."""
+    """Destination operands of cp/mv/install/ln/rsync/tee/dd/truncate."""
     if not tokens:
         return []
+    binary = normalize_binary(tokens[0])
     rest = tokens[1:]
+    if binary == "tee":
+        return [t for t in _non_option_operands(rest) if t and t not in _NULL_SINKS]
+    if binary == "dd":
+        return [t[3:] for t in rest if t.startswith("of=") and t[3:]]
     for idx, token in enumerate(rest):
         if token in ("-t", "--target-directory"):
             return rest[idx + 1 : idx + 2]
@@ -355,23 +808,102 @@ def copy_destination(tokens: list[str]) -> list[str]:
             return [token.split("=", 1)[1]]
         if token.startswith("-t") and not token.startswith("--") and len(token) > 2:
             return [token[2:]]
-    operands = [t for t in rest if not t.startswith("-")]
-    return operands[-1:]
+    operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS.get(binary, frozenset()))
+    if not operands:
+        return []
+    if binary == "truncate":
+        return operands
+    if len(operands) < 2:
+        return operands[-1:]
+    destination = operands[-1]
+    source = operands[-2]
+    if destination.endswith(("/", "\\")) or os.path.isdir(destination):
+        name = os.path.basename(source.rstrip("/\\"))
+        if name:
+            return [destination.rstrip("/\\") + "/" + name]
+    return [destination]
 
 
-def write_targets(segment: str) -> list[str]:
-    """Every path this simple command may write to."""
-    targets = list(redirect_targets(segment))
-    tokens = argv(segment)
+def _sed_targets(tokens: list[str]) -> list[str]:
+    _scripts, files = _sed_operands(tokens)
+    return files
+
+
+def _command_targets(tokens: list[str]) -> list[str]:
     if not tokens:
-        return targets
-    binary = os.path.basename(tokens[0])
-    if binary in _COPY:
+        return []
+    binary = normalize_binary(tokens[0])
+    rest = tokens[1:]
+    if binary == "mv":
+        operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS["mv"])
+        targets = list(operands[:-1]) if len(operands) > 1 else []
         targets.extend(copy_destination(tokens))
-    elif binary in _SED and sed_inplace(tokens):
-        operands = [t for t in tokens[1:] if not t.startswith("-") and t not in ("-e", "-f")]
-        targets.extend(operands[-1:])
-    return [t for t in targets if t]
+        return targets
+    if binary in _COPY:
+        return copy_destination(tokens)
+    if binary in _DELETE:
+        return _non_option_operands(rest)
+    if binary in _SED and sed_inplace(tokens):
+        return _sed_targets(tokens)
+    return []
+
+
+def _segment_variants(segment: str, windows: bool) -> tuple[list[str], ...]:
+    if windows:
+        return argv(segment), _literal_argv(segment)
+    return (argv(segment),)
+
+
+def _dedupe(targets: list[str]) -> list[str]:
+    result: list[str] = []
+    for target in targets:
+        if target and target not in _NULL_SINKS and target not in result:
+            result.append(target)
+    return result
+
+
+def write_targets(text: str, *, windows: bool = False) -> list[str]:
+    """Every path this command line may write to, across all simple commands."""
+    targets: list[str] = []
+    for segment in segments(text):
+        targets.extend(redirect_targets(segment))
+        for variant in _segment_variants(segment, windows):
+            tokens = strip_wrappers(variant)
+            if tokens:
+                targets.extend(_command_targets(tokens))
+    return _dedupe(targets)
+
+
+def _rm_recursive(tokens: list[str]) -> bool:
+    for token in tokens[1:]:
+        if token == "--":
+            break
+        if token == "--recursive":
+            return True
+        if token.startswith("-") and not token.startswith("--") and any(ch in "rR" for ch in token[1:]):
+            return True
+    return False
+
+
+def recursive_delete_targets(text: str, *, windows: bool = False) -> list[str]:
+    """Paths whose whole subtree a recursive delete or move may remove."""
+    targets: list[str] = []
+    for segment in segments(text):
+        for variant in _segment_variants(segment, windows):
+            tokens = strip_wrappers(variant)
+            if not tokens:
+                continue
+            binary = normalize_binary(tokens[0])
+            rest = tokens[1:]
+            if binary == "rm" and _rm_recursive(tokens) or binary == "rmdir":
+                targets.extend(_non_option_operands(rest))
+            elif binary == "mv":
+                operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS["mv"])
+                if any(token in ("-t", "--target-directory") for token in rest):
+                    targets.extend(operands)
+                elif len(operands) > 1:
+                    targets.extend(operands[:-1])
+    return _dedupe(targets)
 
 
 def env_mutations(segment: str) -> list[str]:
@@ -419,13 +951,15 @@ def env_mutations(segment: str) -> list[str]:
 
 
 def commands(text: str, *, windows: bool = False) -> list[list[str]]:
-    """Every simple command in a command line, as argv lists.
+    """Every simple command in a command line, as normalized argv lists.
 
     With ``windows`` each segment is tokenized both the POSIX (Git Bash) way and
     the literal backslash-preserving way; checking both only tightens policy.
     """
     result: list[list[str]] = []
-    for seg in segments(text):
-        variants = (argv(seg), _literal_argv(seg)) if windows else (argv(seg),)
-        result.extend(tokens for tokens in variants if tokens)
+    for segment in segments(text):
+        for tokens in _segment_variants(segment, windows):
+            normalized = strip_wrappers(tokens)
+            if normalized:
+                result.append(normalized)
     return result

@@ -44,12 +44,13 @@ role_overrides:
 | key | values |
 | --- | --- |
 | `profiles` | profile names the host uses for this role (exactly one role each) |
-| `mode` | `rw` (writes anywhere its boundary allows), `docs_only` (file tools only inside `write_globs`), `readonly` (no file writes, no shell write/redirection, no `execute_code`/`browser_exec`, read-only git) |
+| `mode` | `rw` (writes anywhere its boundary allows), `docs_only` (file tools and shell writes only inside `write_globs`, `execute_code` denied), `readonly` (no file writes, shell writes/redirection, `execute_code`/`browser_exec`, destructive shell binaries or read-only git), scratch-only roles: `execute_code` denied as well |
 | `write_globs` | relative globs, required for `docs_only` |
 | `scratch_only` | writes and shell `workdir` must stay under the scratch roots |
-| `allow_push` | default `false`; `git push` needs an explicit opt-in. The subcommand is parsed past env prefixes and global options, so `FOO=1 git push`, `git -c k=v push` and `git -C dir push` are the same push. Not allowed together with `mode: readonly` |
+| `allow_push` | default `false`; `git push` needs an explicit opt-in. The subcommand is parsed past env prefixes, wrappers (`env`, `command`, `time`), grouping/subshell keywords, `.exe` suffixes and global options, so `FOO=1 git push`, `env git push`, `(git push)`, `git.exe push` and `git -c k=v push` are all the same push. Not allowed together with `mode: readonly` |
 | `worktree_boundary` | default `true`; writes and `workdir` stay inside `HERMES_KANBAN_WORKSPACE` |
-| `allowed_runners` | `binary -> [subcommand...]`; when set, only those binaries run in a shell (an explicit `allow_push: true` still wins for `git push`) |
+| `allowed_runners` | `binary -> [subcommand...]`; when set, only those binaries run in a shell (an explicit `allow_push: true` still wins for `git push`). A malformed value (a list, a string, a non-list subcommand, empty item) is `CONFIG_INVALID`. An empty list allows nothing; `"*"` is required to allow every subcommand |
+| `allowed_tools` | host/MCP tool names (fnmatch patterns allowed) that a restricted role (`readonly`, `docs_only`, `scratch_only`) may call in addition to the known read-only/board tools. Used for unknown tools and native mutators; it does not reopen file, shell, code or contract rules |
 
 Booleans are parsed, not coerced: `allow_push: "false"` (a quoted YAML string) is
 a deny, and anything that is not a boolean spelling is `CONFIG_INVALID`. List
@@ -57,12 +58,44 @@ keys reject a bare string instead of iterating its characters.
 
 `readonly` covers what the guard can see: file-tool writes, shell redirection and
 `cp`/`mv`/`tee`/`dd`/`sed -i` destinations, deleting/creating binaries (`rm`,
-`mkdir`, `touch`, `chmod`, …) and code tools. A shell command that writes from
-*inside* a program (`python3 -c "open(...).write(...)"`) is not detected — that is
-the "not a sandbox" limit below. `docs_only` checks file tools and shell write
-targets that are not relative to the workspace; `echo x > src/app.py` from a
-relative `workdir` is caught only through the workspace boundary, so keep
-`worktree_boundary: true` for docs roles.
+`mkdir`, `touch`, `chmod`, …), code tools, and `find`/`sed`/git options that can
+write or execute (`find -delete`/`-exec*`/`-ok*`/`-fprint*`, `sed` `w`/`e`
+scripts, `git --output`/`--ext-diff`/`-c`/`--config-env`). A shell command that
+writes from *inside* a program (`python3 -c "open(...).write(...)"`) is not
+detected — that is the "not a sandbox" limit below. Shell writes use the same
+role checks as file tools: `docs_only` checks every shell write target against
+its `write_globs` relative to `workdir`, `scratch_only` checks scratch roots and
+`worktree_boundary` checks the workspace; worker-control patterns apply to shell
+writes too.
+
+`execute_code` (and `browser_exec`) run arbitrary code, so `readonly`,
+`docs_only` and `scratch_only` roles deny them (`READONLY_PROFILE`, `DOCS_ONLY`,
+`SCRATCH_ONLY`). An `rw` role with a boundary is **allowed** to use them and
+that is an explicit documented limit: the guard cannot see which paths the
+embedded code writes, so an `rw` agent can use `execute_code` to write outside
+`HERMES_KANBAN_WORKSPACE` (still subject to tier-1 contract checks on tool
+calls the code makes through the host). Isolate host agents that need a hard
+filesystem boundary at the OS level.
+
+## Unknown tools and MCP
+
+Tools are classified rather than matched against only a short list. Host
+`write_file`/`patch`/`edit_file`/`create_file`/`apply_patch` (including a V4A
+patch body whose `Update File`, `Add File`, `Delete File` and `Move to` headers
+name paths) are checked path by path; a write call with no recognisable path is
+denied with `UNKNOWN_WRITE_TARGET`. `mcp__<server>__<tool>` is classified by its
+tool suffix: write-like suffixes run the same path checks (tier 1 included, so
+an MCP write to a contract file is `CONTROL_WRITE` even for operators and
+reviewers), shell-like suffixes run the shell checks (push gate, env overrides,
+write targets, runner allowlist), and read-like suffixes run the path-read
+checks. Native mutators `process_manage`, `skill_manage` and `cronjob_manage`
+are `MUTATING_TOOL` for restricted roles.
+
+For `readonly`, `docs_only` and `scratch_only`, **any tool not known to be
+read-only/board-safe is denied by default with `UNKNOWN_TOOL`**. Add a name or
+fnmatch pattern to `allowed_tools` to allow it explicitly. `rw` roles keep the
+fallthrough allow for unrecognised tools. The README is the policy contract for
+how unknown tools behave: restricted roles fail closed, `rw` roles do not.
 
 A profile that is neither in `operator_profiles` nor mapped to a role is denied
 with `UNMAPPED_PROFILE` (fail closed, unaffected by the kill switch). The active
@@ -99,6 +132,7 @@ The guard must never disappear because its own config is broken:
 | `shared_config_path` points at a missing file | `CONFIG_INVALID` (tier 1) instead of a silent fallback |
 | no `roles` and no legacy keys | `CONFIG_INVALID` on every call (tier 2) |
 | `strict_config: true` with an unknown key in the shared YAML | `CONFIG_INVALID` (tier 2) |
+| malformed `allowed_runners` (list, string subcommand, non-list, empty item) or `allowed_tools` | `CONFIG_INVALID` (tier 2), never a widened allowlist |
 | `register()` itself raises | a blocking policy is installed anyway |
 
 Tier 1 errors block regardless of `enabled` and the kill switch; tier 2 errors
@@ -126,6 +160,12 @@ roles block.
 
 ## Paths
 
+Reads and writes share one canonicaliser: shell `$VAR`/`${VAR}` and `~` are
+expanded, Windows MSYS/Cygwin drive prefixes (`/c/...`, `/cygdrive/c/...`) map to
+`C:/...`, relative paths join against `workdir`, and links/junctions are resolved
+before the scratch and workspace exemptions and before path matching. `write_file`
+and `echo x >` therefore get the same decision for the same canonical path.
+
 `worker_control_patterns` and `protected_control_code_patterns` are anchored to
 `{hermes_root}` — the host root, i.e. `HERMES_HOME` with a trailing
 `/profiles/<name>` removed — plus an optional `/profiles/<name>` segment. Both
@@ -147,7 +187,13 @@ roots and the current workspace.
 
 `shell_parser.py` keeps reads from looking like writes: `2>&1`, `>&2` and
 `>/dev/null` are not writes, `sed -n` reads, only `sed -i` writes, and only the
-destination of `cp`/`mv` counts.
+destination of `cp`/`mv` counts. It parses every simple command in a chain
+(after assignments, wrappers, shell keywords and grouping), understands quoted
+and escaped redirect targets, `tee`/`sed -i` operands, `dd of=`, directory copy
+destinations, `rm`/`mv`/`unlink` targets and recursive deletes of parents of
+protected paths, and skips heredoc bodies so body text cannot hide a later
+command. It is still a parser, not a sandbox: command substitution, `sh -c`
+strings and code run by interpreters remain best-effort limits.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the
