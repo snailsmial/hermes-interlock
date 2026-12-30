@@ -26,6 +26,9 @@ ROOT_PROFILE = "default"
 SUPPORTED_PLATFORMS = ("darwin", "linux")
 ROLE_NAMES = ("builder", "orchestrator", "reviewer", "scout")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+HOST_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+PROFILE_IDENTITY_MARKERS = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
+DELETED_PROFILES_DIRNAME = ".deleted"
 REQUIRES_RE = re.compile(r"^requires_hermes:\s*['\"]?([^'\"\s#]+)", re.MULTILINE)
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 REQUIREMENT_RE = re.compile(r"^>=\s*(\d+(?:\.\d+)*)\Z")
@@ -108,12 +111,35 @@ def _probe_hermes_version() -> str | None:
     return ".".join(match.groups()) if match else None
 
 
+def _is_live_profile_dir(entry: Path, deleted_root: Path) -> bool:
+    if not entry.is_dir() or not HOST_PROFILE_NAME.match(entry.name):
+        return False
+    if (deleted_root / entry.name).exists():
+        return False
+    return any((entry / marker).is_file() or (entry / marker).is_symlink() for marker in PROFILE_IDENTITY_MARKERS)
+
+
 def list_profiles(hermes_root: Path) -> tuple[str, ...]:
     names = {ROOT_PROFILE}
     root = hermes_root / PROFILES_DIRNAME
+    deleted_root = root / DELETED_PROFILES_DIRNAME
     if root.is_dir():
-        names.update(entry.name for entry in root.iterdir() if entry.is_dir() and not entry.name.startswith("."))
+        names.update(
+            entry.name
+            for entry in sorted(root.iterdir())
+            if entry.name != ROOT_PROFILE and _is_live_profile_dir(entry, deleted_root)
+        )
     return tuple(sorted(names))
+
+
+def profile_soul_path(hermes_root: Path, profile: str) -> Path:
+    if profile == ROOT_PROFILE:
+        return hermes_root / scaffold.SOUL_FILENAME
+    return hermes_root / PROFILES_DIRNAME / profile / scaffold.SOUL_FILENAME
+
+
+def _role_contract_source(hermes_root: Path, role: str) -> Path:
+    return hermes_root / scaffold.AGENTS_DIRNAME / role / scaffold.SOUL_FILENAME
 
 
 def detect_host(hermes_root: Path) -> Host:
@@ -133,9 +159,15 @@ def detect_host(hermes_root: Path) -> Host:
 def preflight_checks(host: Host) -> tuple[Check, ...]:
     platform_ok = host.platform in SUPPORTED_PLATFORMS
     supported = ", ".join(SUPPORTED_PLATFORMS)
-    platform_reason = (
-        host.platform if platform_ok else f"unsupported platform: {host.platform} (supported: {supported})"
-    )
+    if platform_ok:
+        platform_reason = host.platform
+    elif host.platform == "win32":
+        platform_reason = (
+            f"unsupported platform: {host.platform} (supported: {supported}); "
+            "Windows stays gated until role-guard GH #31 and GH #34 close; see README"
+        )
+    else:
+        platform_reason = f"unsupported platform: {host.platform} (supported: {supported})"
     if host.hermes_version is None:
         hermes_ok, hermes_reason = False, "hermes CLI version not found (is `hermes` on PATH?)"
     elif version_satisfies(host.hermes_version, host.requires_hermes):
@@ -460,9 +492,25 @@ def render_host(host: Host) -> str:
     return "\n".join(_host_summary(host))
 
 
+def _placement_lines(hermes_root: Path, mappings: Mapping[str, Sequence[str]]) -> list[str]:
+    lines = [
+        "profile contract placement (the host loads <HERMES_HOME>/SOUL.md, not "
+        ".agents/<role>/SOUL.md; copy each mapped contract and never overwrite an "
+        "existing profile SOUL.md):"
+    ]
+    for role in sorted(mappings):
+        source = _role_contract_source(hermes_root, role)
+        for profile in mappings[role]:
+            destination = profile_soul_path(hermes_root, profile)
+            lines.append(f"  {role} -> {profile}: copy {source} to {destination}")
+    return lines
+
+
 def render_plan(plan: InitPlan, apply: bool) -> str:
     lines = _host_summary(plan.host)
     lines.extend(_mapping_summary(plan))
+    lines.append("")
+    lines.extend(_placement_lines(plan.host.config_path.parent, plan.mappings))
     lines.append("")
     config_path = plan.host.config_path
     if apply:
@@ -495,6 +543,43 @@ def render_plan(plan: InitPlan, apply: bool) -> str:
     return "\n".join(lines)
 
 
+def _profile_soul_check(hermes_root: Path, mappings: Mapping[str, Sequence[str]]) -> Check:
+    missing: list[str] = []
+    differing: list[str] = []
+    unreadable: list[str] = []
+    matched = 0
+    for role in sorted(mappings):
+        if role not in scaffold.ROLE_MODES:
+            continue
+        expected = scaffold.render_soul(role)
+        source = _role_contract_source(hermes_root, role)
+        for profile in mappings[role]:
+            destination = profile_soul_path(hermes_root, profile)
+            if not _path_present(destination):
+                missing.append(f"{profile}: copy {source} to {destination}")
+                continue
+            try:
+                actual = destination.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                unreadable.append(f"{profile}: cannot read {destination}")
+                continue
+            if actual == expected:
+                matched += 1
+            else:
+                differing.append(f"{profile}: {destination} differs from {source}; merge by hand (never overwritten)")
+    issues = missing + differing + unreadable
+    if issues:
+        return Check("profile SOUL.md", False, "; ".join(issues), blocking=False)
+    if matched:
+        return Check(
+            "profile SOUL.md",
+            True,
+            f"{matched} mapped profile(s) match their role contract",
+            blocking=False,
+        )
+    return Check("profile SOUL.md", False, "no mapped role contract to verify", blocking=False)
+
+
 def check_items(
     host: Host,
     flag_mappings: Mapping[str, Sequence[str]] | None = None,
@@ -521,6 +606,7 @@ def check_items(
         else:
             mapped = sum(len(profiles) for profiles in mappings.values())
             items.append(Check("profiles", True, f"{mapped} mapped profile(s), no unmapped host profiles"))
+        items.append(_profile_soul_check(host.config_path.parent, mappings))
     return tuple(items)
 
 
