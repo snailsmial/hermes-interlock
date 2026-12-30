@@ -648,6 +648,48 @@ def test_read_config_mappings_accepts_custom_role_names():
     assert operators == ("ops",)
 
 
+def test_cli_check_reports_impossible_yaml_date_as_not_ready(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_text(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\nx: 2026-13-45\n",
+        encoding="utf-8",
+    )
+    code = plugin.main(["init", "--check", "--hermes-root", str(root), "--project", str(project)])
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "not ready:" in out
+    assert "result: not ready" in out
+    assert "ValueError" not in err
+    assert "Traceback" not in out
+
+
+def test_cli_preview_reports_unreadable_utf16_config_without_traceback(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_bytes(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\n".encode("utf-16")
+    )
+    code = plugin.main(_init_args(root, project, *_mapped_args()))
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "cannot read existing" in out
+    assert "UnicodeDecodeError" not in err
+    assert "Traceback" not in out
+
+
 def test_cli_check_reports_utf16_config_not_ready_without_traceback(tmp_path, monkeypatch, capsys):
     import kanban_ops_plugin as plugin
 

@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -150,8 +150,6 @@ def _to_epoch(value: object) -> int | None:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
     try:
         return int(parsed.timestamp())
     except (OverflowError, OSError, ValueError):

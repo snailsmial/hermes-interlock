@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import observer
@@ -292,6 +294,31 @@ def test_unreadable_utf8_state_file_is_overwritten(stalled_board, tmp_path):
     data = json.loads(state.read_text(encoding="utf-8"))
     assert data["version"] == 2
     assert observer.load_state(state, stalled_board) == {"t_1": "running|1000|7"}
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="tzset is not available on this platform")
+def test_offsetless_iso_times_use_local_timezone_like_the_host(make_board, tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC-7")
+    time.tzset()
+    try:
+        start = int(datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=7))).timestamp())
+        board = make_board(
+            [
+                {
+                    "id": "t_local",
+                    "status": "running",
+                    "created_at": "2026-01-01T12:00:00",
+                    "started_at": "2026-01-01T12:00:00",
+                    "last_heartbeat_at": None,
+                    "current_run_id": None,
+                }
+            ]
+        )
+        run = observer.observe(board, tmp_path / "observed.json", now=start + 1000, stall_seconds=900)
+        assert [(o.task_id, o.idle_seconds) for o in run.emitted] == [("t_local", 1000)]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_iso_timestamps_are_converted_and_bad_times_do_not_stop_the_report(make_board, tmp_path):

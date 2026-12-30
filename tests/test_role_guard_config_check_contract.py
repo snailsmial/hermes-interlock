@@ -85,6 +85,27 @@ CASES = [
         "roles:\n  tinkerer:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\n",
         True,
     ),
+    (
+        "impossible_yaml_date",
+        BASE + "x: 2026-13-45\n",
+        False,
+    ),
+    *[
+        (f"invalid_regex_{key}", BASE + f'{key}: ["["]\n', False)
+        for key in (
+            "always_control_patterns",
+            "worker_control_patterns",
+            "protected_control_code_patterns",
+            "protected_read_patterns",
+            "protected_db_patterns",
+            "guarded_env_patterns",
+        )
+    ],
+    (
+        "valid_hermes_root_pattern",
+        BASE + 'protected_read_patterns: ["{hermes_root}/secret.txt"]\n',
+        True,
+    ),
 ]
 
 

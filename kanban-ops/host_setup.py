@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -274,6 +275,16 @@ _LIST_KEYS = frozenset(
         "gated_title_prefixes",
     }
 )
+_PATTERN_KEYS = frozenset(
+    {
+        "always_control_patterns",
+        "worker_control_patterns",
+        "protected_control_code_patterns",
+        "protected_read_patterns",
+        "protected_db_patterns",
+        "guarded_env_patterns",
+    }
+)
 _MAPPING_KEYS = frozenset({"roles", "reviewer_allowed_runners", "role_overrides"})
 _INPUT_KEYS = _BOOL_KEYS | _LIST_KEYS | _MAPPING_KEYS | {"shared_config_path", "unmapped_profile_policy"}
 _LEGACY_ROLE_MODES = {"orchestrator": "docs_only", "scout": "rw", "builder": "rw", "reviewer": "readonly"}
@@ -336,11 +347,25 @@ def _load_yaml_document(text: str) -> object:
     UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
     try:
         return yaml.load(text, Loader=UniqueKeyLoader)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         raise SetupError(f"role-guard.yaml is not valid YAML: {exc}") from exc
 
 
-def _validate_role_guard_data(data: object) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+def _validate_patterns(values: Mapping[object, object], root: Path | None) -> None:
+    raw_root = os.path.normpath(str(root if root is not None else "/hermes")).replace("\\", "/")
+    escaped_root = re.escape(raw_root)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for key in sorted(_PATTERN_KEYS):
+        for pattern in values.get(key, ()):
+            try:
+                re.compile(str(pattern).replace("{hermes_root}", escaped_root), flags)
+            except re.error as exc:
+                raise SetupError(f"{key} entry {pattern!r} is not a valid regex ({exc})") from exc
+
+
+def _validate_role_guard_data(
+    data: object, root: Path | None = None
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
     """Validate the same policy fields role-guard's ``Config.from_mapping`` validates."""
     if data is None:
         raise SetupError("role-guard.yaml is empty")
@@ -359,6 +384,8 @@ def _validate_role_guard_data(data: object) -> tuple[dict[str, tuple[str, ...]],
             values[key] = value
         else:
             values[key] = value
+
+    _validate_patterns(values, root)
 
     strict_config = bool(values.get("strict_config", False))
     if strict_config:
@@ -455,10 +482,10 @@ def _validate_role_guard_data(data: object) -> tuple[dict[str, tuple[str, ...]],
     return cleaned, normalized_operators
 
 
-def read_config_mappings(text: str) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+def read_config_mappings(text: str, root: Path | None = None) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
     if text.startswith("\ufeff"):
         text = text[1:]
-    return _validate_role_guard_data(_load_yaml_document(text))
+    return _validate_role_guard_data(_load_yaml_document(text), root=root)
 
 
 def read_config_file(path: Path) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
@@ -470,7 +497,7 @@ def read_config_file(path: Path) -> tuple[dict[str, tuple[str, ...]], tuple[str,
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise SetupError(f"file is not UTF-8 ({exc})") from exc
-    return read_config_mappings(text)
+    return read_config_mappings(text, root=path.parent)
 
 
 def _path_present(path: Path) -> bool:
@@ -572,7 +599,7 @@ def _write_new(path: Path, text: str) -> bool:
 def _config_diff(path: Path, proposed: str) -> str:
     try:
         existing = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return f"  (cannot read existing {path}: {exc})"
     lines = list(
         difflib.unified_diff(
