@@ -61,7 +61,7 @@ def profile_name(env: Mapping[str, str] | None = None) -> str:
     home = str(source.get("HERMES_HOME") or "").strip()
     if home:
         parts = Path(home).expanduser().parts
-        # The host accepts only a direct child of its profiles root.
+        # upstream: the host accepts only a direct child of its profiles root.
         if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1] not in ("", ".", ".."):
             return parts[-1]
     return "default"

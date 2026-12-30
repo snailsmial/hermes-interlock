@@ -128,6 +128,33 @@ def test_escaped_redirect_does_not_hide_reviewer_commands(host):
         assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked, command
 
 
+def test_backslash_newline_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("true && \\\ngit push", "true && \\\n  git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_backslash_newline_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    for command in (
+        "true && \\\nexport HERMES_KANBAN_DB=x",
+        "true && \\\n  ROLE_GUARD_DISABLE=1 git status",
+    ):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE", command
+
+
+def test_redirect_after_fd_duplication_is_a_control_write(host):
+    root, _, _ = host
+    pol = make_policy(host)
+    target = root / "role-guard.yaml"
+    for command in (f"echo x 2>&1>{target}", f"echo x >&2>{target}", f"echo x 2>&->{target}"):
+        for profile in ("builder", "default"):
+            assert pol.evaluate("terminal", {"command": command}, profile).code == "CONTROL_WRITE", (
+                command,
+                profile,
+            )
+
+
 def test_gated_title(host):
     pol = make_policy(host)
     assert pol.evaluate("kanban_create", {"title": "Harvest: merge cards"}, "orchestrator").code == "TITLE_GATED"

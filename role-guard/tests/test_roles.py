@@ -504,6 +504,8 @@ def test_readonly_role_denies_shell_writes_and_code_tools(host):
         pol.evaluate("execute_code", {"code": "open('/tmp/x','w').write('x')"}, "reviewer").code == "READONLY_PROFILE"
     )
     assert pol.evaluate("terminal", {"command": "git status"}, "reviewer").allowed
+    for command in ("x=$(git log 2>&1)", "x=`git log 2>&1`"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
 
 
 def test_roles_block_plus_legacy_keys_warns_about_the_dropped_mapping(host):

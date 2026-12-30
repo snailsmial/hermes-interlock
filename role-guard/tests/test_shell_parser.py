@@ -48,6 +48,21 @@ def test_escaped_redirect_operator_does_not_hide_the_next_command():
     assert segments("echo \\<& git push") == ["echo \\<", "git push"]
 
 
+def test_backslash_newline_is_dropped_before_splitting():
+    """An unquoted backslash-newline is a line continuation, not part of the command."""
+    assert segments("true && \\\ngit push") == ["true", "git push"]
+    assert segments("true && \\\n  git push") == ["true", "git push"]
+
+
+def test_redirect_after_fd_duplication_ends_at_metacharacter():
+    """`2>&1>file` writes `file`; `>&` consumes only the fd word."""
+    assert redirect_targets("echo x 2>&1>RG") == ["RG"]
+    assert redirect_targets("echo x >&2>RG") == ["RG"]
+    assert redirect_targets("echo x 2>&->RG") == ["RG"]
+    assert redirect_targets("x=$(git log 2>&1)") == []
+    assert redirect_targets("x=`git log 2>&1`") == []
+
+
 def test_null_sinks_are_not_writes():
     assert redirect_targets("pytest -q >/dev/null 2>/dev/null") == []
 

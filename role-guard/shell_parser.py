@@ -93,6 +93,11 @@ def segments(text: str) -> list[str]:
             i += 1
             continue
         if ch == "\\":
+            if i + 1 < len(clean) and clean[i + 1] == "\n":
+                # Line continuation: the shell deletes `\<newline>` before
+                # tokenizing, so the next line is part of the same command.
+                i += 2
+                continue
             buf.append(ch)
             escaped = True
             redirect_before = False
@@ -191,7 +196,7 @@ def _read_target(text: str, start: int) -> tuple[str, int]:
             quote = ch
             i += 1
             continue
-        if ch in " \t\n;&|":
+        if ch in " \t\n;&|<>()`":
             break
         buf.append(ch)
         i += 1
