@@ -63,6 +63,23 @@ def test_redirect_after_fd_duplication_ends_at_metacharacter():
     assert redirect_targets("x=`git log 2>&1`") == []
 
 
+def test_redirect_target_starting_with_metacharacter_is_an_unknown_write():
+    """A target that starts with ``, `(` or `>` is still a write, not an empty word."""
+    for command in (
+        "echo x >`echo src/app.py`",
+        "git diff > >(tee src/app.py)",
+        "echo x >&`echo src/app.py`",
+        "git diff >& >(tee src/app.py)",
+    ):
+        assert redirect_targets(command), command
+
+
+def test_comment_ending_in_backslash_still_ends_at_newline():
+    assert strip_comments("echo \\a # note \\\ngit push").strip() == "echo \\a \ngit push".strip()
+    assert segments("echo \\a # note \\\ngit push") == ["echo \\a", "git push"]
+    assert strip_comments("echo \\# a").strip() == "echo \\# a"
+
+
 def test_null_sinks_are_not_writes():
     assert redirect_targets("pytest -q >/dev/null 2>/dev/null") == []
 

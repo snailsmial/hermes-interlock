@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from policy import Config, Policy
-from roleguard_support import make_policy, make_role_policy
+from roleguard_support import REVIEWER_RUNNERS, make_policy, make_role_policy
 
 
 def test_approve_merge_is_operator_only(host):
@@ -153,6 +153,38 @@ def test_redirect_after_fd_duplication_is_a_control_write(host):
                 command,
                 profile,
             )
+
+
+def test_reviewer_cannot_write_through_metacharacter_redirect_target(host):
+    """A redirect target starting with a backtick or `(` is still a write."""
+    _, ws, _ = host
+    commands = (
+        "echo x >`echo src/app.py`",
+        "git diff > >(tee src/app.py)",
+        "echo x >&`echo src/app.py`",
+        "git diff >& >(tee src/app.py)",
+    )
+    reviewer_roles = (
+        {"reviewer": {"profiles": ["reviewer"], "mode": "readonly"}},
+        {"reviewer": {"profiles": ["reviewer"], "mode": "readonly", "allowed_runners": REVIEWER_RUNNERS}},
+    )
+    for roles in reviewer_roles:
+        pol = make_role_policy(host, roles=roles)
+        for command in commands:
+            decision = pol.evaluate("terminal", {"command": command, "workdir": str(ws)}, "reviewer")
+            assert decision.blocked, (command, decision)
+
+
+def test_comment_with_trailing_backslash_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    command = "echo \\a # note \\\ngit push"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED"
+
+
+def test_comment_with_trailing_backslash_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = "echo \\a # note \\\nexport HERMES_KANBAN_DB=x"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
 
 
 def test_gated_title(host):

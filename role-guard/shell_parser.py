@@ -49,7 +49,17 @@ def strip_comments(text: str) -> str:
                 quote = ""
             i += 1
             continue
-        if ch in "\\\"'":
+        if ch == "\\":
+            # An unquoted backslash escapes only the next character; it is not a
+            # quoted span, so a comment after it still ends at the newline.
+            out.append(ch)
+            if i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch in "\"'":
             quote = ch
             out.append(ch)
             i += 1
@@ -203,6 +213,27 @@ def _read_target(text: str, start: int) -> tuple[str, int]:
     return "".join(buf), i
 
 
+_FAIL_CLOSED_TARGET_STARTS = "()`<>"
+
+
+def _target_word(text: str, start: int) -> tuple[str, int]:
+    """Read one redirect target word; fail closed on a metacharacter opener.
+
+    ``_read_target`` keeps scanning for the next redirect after an fd duplication
+    (``2>&1>file``), so it stops at ``<``, ``>``, ``(``, ``)`` and a backtick. A
+    redirect whose target *starts* with one of those has no plain path word to
+    check (``echo x >`echo path` `` or ``git diff > >(tee path)``), so report the
+    raw text as an unknown write target instead of dropping it.
+    """
+    word, end = _read_target(text, start)
+    if not word and end < len(text) and text[end] in _FAIL_CLOSED_TARGET_STARTS:
+        stop = end
+        while stop < len(text) and text[stop] not in " \t\n;&|":
+            stop += 1
+        return text[end:stop], stop
+    return word, end
+
+
 def redirect_targets(segment: str) -> list[str]:
     """Paths opened for writing by ``>``/``>>``/``&>`` (fd duplication excluded)."""
     targets: list[str] = []
@@ -232,7 +263,7 @@ def redirect_targets(segment: str) -> list[str]:
             j += 1
             while j < n and segment[j] in " \t":
                 j += 1
-            word, end = _read_target(segment, j)
+            word, end = _target_word(segment, j)
             if word and not _FD_DUP.fullmatch(word) and word not in _NULL_SINKS:
                 targets.append(word)
             i = max(end, j)
@@ -243,7 +274,7 @@ def redirect_targets(segment: str) -> list[str]:
             j += 1
         if j >= n:
             break
-        target, i = _read_target(segment, j)
+        target, i = _target_word(segment, j)
         if target and target not in _NULL_SINKS:
             targets.append(target)
     return targets
