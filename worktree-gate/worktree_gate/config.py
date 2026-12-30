@@ -118,6 +118,13 @@ class Settings:
         return self.state_dir / "logs"
 
 
+def _expand_path(raw: str, key: str) -> Path:
+    try:
+        return Path(raw).expanduser()
+    except (OSError, RuntimeError) as exc:
+        raise ContractError("CONFIG_INVALID", f"{key} {raw!r} cannot be expanded: {exc}") from exc
+
+
 def resolve_state_dir(
     env: Mapping[str, str] | None = None, shared: Mapping[str, Any] | None = None, root: Path | None = None
 ) -> Path:
@@ -129,12 +136,12 @@ def resolve_state_dir(
     source = os.environ if env is None else env
     configured = (source.get("HERMES_GATE_STATE_DIR") or "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return _expand_path(configured, "HERMES_GATE_STATE_DIR")
     values = shared or {}
-    if "state_dir" in values:
+    if values.get("state_dir") is not None:
         from_shared = _config_str(values["state_dir"], "state_dir").strip()
         if from_shared:
-            return Path(from_shared).expanduser()
+            return _expand_path(from_shared, "state_dir")
     return (root or hermes_root()) / STATE_DIR_NAME
 
 
@@ -152,7 +159,8 @@ def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None
 
 def _build_settings(source: Mapping[str, str], shared: Mapping[str, Any], root: Path | None) -> Settings:
     def pick(key: str, default: Any) -> Any:
-        return shared.get(key, default)
+        value = shared.get(key)
+        return default if value is None else value
 
     shared_key_file = _config_str(pick("evidence_key_file", ""), "evidence_key_file")
     return Settings(

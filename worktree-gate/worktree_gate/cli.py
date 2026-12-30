@@ -1040,6 +1040,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         started=result.started,
         ended=result.ended,
         runner=profile,
+        attempts=result.attempts,
     )
     sign_with_signal(receipt, SIGNAL_VERIFY)
     path = evidence.write_receipt(settings.receipts_dir, receipt, evidence.sign(key, receipt))
@@ -1053,6 +1054,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 "tree": tree,
                 "exit_code": result.exit_code,
                 "timed_out": result.timed_out,
+                "attempts": result.attempts,
                 "receipt": str(path),
                 "raw_output_paths": [str(item) for item in result.output_paths],
                 "cleanup": list(result.cleanup),
@@ -1321,7 +1323,9 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "that group cannot survive. A child that calls setsid() leaves the group and can survive; its pipes are "
             "drained only for the grace window. The direct child is always reaped. On Windows the child is created "
             "suspended, assigned to the kill-on-close Job Object, then resumed, so it runs no code outside the job. "
-            "max_attempts retries a failed or timed-out preset until that limit. cleanup_hooks run after the preset "
+            "max_attempts retries a failed or timed-out preset until that limit; each attempt keeps its own logs "
+            "(stdout.log/stderr.log, then stdout.<n>.log/stderr.<n>.log) and the final attempt count is recorded as "
+            "attempts in the JSON output and result.attempts in the receipt. cleanup_hooks run after the preset "
             "under the same supervision. Stdout and stderr are drained, bounded and reported as raw_output_paths; the "
             "signed receipt is written atomically (tmp + rename)."
         ),

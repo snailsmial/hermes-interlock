@@ -141,19 +141,26 @@ never redirect the target ref.
 ## Shared config and preset run options
 
 `worktree-gate.yaml` is parsed strictly: invalid YAML, a non-mapping document,
-wrong types and unrecognised booleans are `CONFIG_INVALID` (exit 2, no
-traceback), and the error names the file. Booleans accept YAML booleans, `1`/`0`, or the strings
+wrong types, unexpandable paths and unrecognised booleans are `CONFIG_INVALID`
+(exit 2, no traceback), and the error names the file. Booleans accept YAML
+booleans, `1`/`0`, or the strings
 `true/false/yes/no/on/off`; `"false"` disables `allow_repo_overlay`, it does not
 enable it. Integer timeouts must be non-negative integers, and `extra_safe_env`
-must be a list of names. A broken shared config never unloads the plugin: the
-`gate` command stays available to report `CONFIG_INVALID`, and the `pre_verify`
-hook stays registered with `enforce` treated as `true` (logged) unless the host
-plugin config sets `enforce` explicitly.
+must be a list of names. A key left null (for example `state_dir:`) means the
+default. A broken shared config never unloads the plugin: the `gate` command
+stays available to report `CONFIG_INVALID`, and the `pre_verify` hook stays
+registered. On a coding turn inside a board task the hook returns a `continue`
+directive naming the file and `CONFIG_INVALID` (fail-closed), even when
+`enforce` is unset; outside a board task it stays silent. `enforce` is re-read
+from `worktree-gate.yaml` on every turn, so fixing the file takes effect without
+a restart; a host plugin config that sets `enforce` explicitly overrides it.
 
 Preset run keys:
 
 - `max_attempts` (1-10): `verify` retries a failing or timed-out preset until it
-  passes or reaches the limit; the receipt records the final attempt.
+  passes or reaches the limit. Each attempt keeps its own logs (`stdout.log` /
+  `stderr.log`, then `stdout.<n>.log` / `stderr.<n>.log`), and `attempts` is
+  recorded in the JSON output and as `result.attempts` in the receipt.
 - `skip_names`: presets removed from the required set computed by `review-run`,
   `approve-merge` and the `pre_verify` hook (transitively until stable). An
   explicit `review-run --require` only applies `skip_names` of the selected
@@ -192,8 +199,10 @@ with `enforce: false` (the default) — writes one JSON shadow line per turn
 instead of blocking. With `enforce: true` it returns the documented
 `{"action": "continue"}` / `{"decision": "block"}` directive naming the missing
 preset and the exact `hermes gate verify …` / `review-run` command. An
-unreadable board, manifest, key or evidence directory degrades to a warning
-line, never a block; only a tampered receipt (`RECEIPT_INVALID`) fails closed.
+unreadable `worktree-gate.yaml` returns a `CONFIG_INVALID` continue directive
+inside a board task and stays silent outside one. An unreadable board,
+manifest, key or evidence directory degrades to a warning line, never a block;
+only a tampered receipt (`RECEIPT_INVALID`) fails closed.
 
 ## Compatibility
 

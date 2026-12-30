@@ -71,6 +71,7 @@ def test_allow_repo_overlay_true_values_enable_overlays(tmp_path, value):
         "extra_safe_env: [PATH, 1]\n",
         "state_dir: 123\n",
         "state_dir: 2026-13-45\n",
+        "state_dir: ~nosuchuser/x\n",
         "evidence_key_file: []\n",
         "enforce: maybe\n",
         "just-a-list\n",
@@ -80,6 +81,14 @@ def test_bad_config_yaml_and_types_raise_config_invalid(tmp_path, text):
     with pytest.raises(ContractError) as exc:
         _settings(tmp_path, text)
     assert exc.value.code == "CONFIG_INVALID"
+
+
+def test_null_config_values_mean_the_default(tmp_path):
+    settings = _settings(tmp_path, "state_dir:\nevidence_key_file:\nlock_timeout_seconds:\nallow_repo_overlay:\n")
+    assert settings.state_dir == tmp_path / "hermes" / "worktree-gate"
+    assert settings.evidence_key_file == ""
+    assert settings.lock_timeout_seconds == 600
+    assert settings.allow_repo_overlay is False
 
 
 def test_config_invalid_error_names_the_shared_file_without_blaming_role_guard(tmp_path):

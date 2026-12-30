@@ -632,12 +632,14 @@ def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(mo
     assert rc == 7
     assert summary["exit_code"] == 7
     assert summary["timed_out"] is False
+    assert summary["attempts"] == 1
     assert summary["cleanup"] == ["cleanup_hooks[0] exited 9"]
     dumped = json.loads(Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8"))
     assert dumped == {"extra": "forwarded", "hidden": None}
     stored, signature = evidence.read_receipt(Path(summary["receipt"]))
     assert evidence.verify(evidence.validate_key(key_path), stored, signature)
     assert evidence.describe(stored)["exit_code"] == 7
+    assert stored["result"]["attempts"] == 1
 
 
 def test_verify_refuses_to_sign_when_the_tree_changes_during_the_run(monkeypatch, tmp_path, capsys):
@@ -723,6 +725,54 @@ def test_max_attempts_stops_after_the_declared_limit(tmp_path):
     )
     assert result.exit_code == 1
     assert counter.read_text() == "3"
+
+
+def test_max_attempts_preserves_every_attempt_log_and_records_the_count(tmp_path):
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); "
+        "print(f'attempt {n}'); sys.exit(1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(tmp_path / "attempts"))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.attempts == 3
+    for index in (1, 2, 3):
+        suffix = "" if index == 1 else f".{index}"
+        assert (result.evidence_dir / f"stdout{suffix}.log").read_text(encoding="utf-8").strip() == f"attempt {index}"
+        assert (result.evidence_dir / f"stderr{suffix}.log").is_file()
+    assert result.output_paths[0].read_text(encoding="utf-8").strip() == "attempt 3"
+
+
+def test_a_symlink_loop_workdir_fails_without_a_runtime_error(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    loop = repo / "loop"
+    os.symlink(loop, loop)
+    original_resolve = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self == loop:
+            raise RuntimeError(f"Symlink loop from {self!r}")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(ContractError) as exc:
+        verify.run_preset(
+            _preset(command="true", workdir="loop"),
+            board="alpha",
+            task="t1",
+            repo_root=repo,
+            state_dir=tmp_path / "state",
+            grace_seconds=0.2,
+        )
+    assert exc.value.code == "WORKTREE_MISSING"
 
 
 def test_background_child_with_redirected_output_does_not_survive_verify(tmp_path):

@@ -11,7 +11,8 @@ without a parser for this repo. Exactly five top-level keys:
   preset names this receipt attests).
 * ``resolvedDependencies`` - ``commit``, ``tree`` and ``manifest`` (SHA-256 of
   the board manifest bytes), so a receipt names exact bytes, never a branch.
-* ``result`` - ``exitCode``, ``timedOut``, ``started``, ``ended``, ``recordedAt``.
+* ``result`` - ``exitCode``, ``timedOut``, ``started``, ``ended``, ``recordedAt``,
+  ``attempts`` (how many preset attempts ran before this verdict).
 
 The HMAC-SHA256 signature covers the canonical JSON of all five keys, so it is
 integrity, not authenticity: an agent running as the same OS user can read the
@@ -147,6 +148,7 @@ def build_receipt(
     started: float,
     ended: float,
     runner: str,
+    attempts: int = 1,
 ) -> dict[str, Any]:
     """Build the v2 payload the verification process signs for one preset run."""
     return {
@@ -165,6 +167,7 @@ def build_receipt(
             "started": round(started, 3),
             "ended": round(ended, 3),
             "recordedAt": round(time.time(), 3),
+            "attempts": int(attempts),
         },
     }
 

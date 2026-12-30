@@ -33,13 +33,20 @@ Failure posture:
   refusing to work over a file we cannot read would wedge every turn.
 * board database, manifest, evidence directory or key unreadable - one warning
   in the shadow log and no directive. A broken gate must not wedge every turn.
+* shared ``worktree-gate.yaml`` invalid - for a coding turn with changed paths
+  inside a board task, a ``continue`` directive naming the file and
+  ``CONFIG_INVALID`` (the gate fails closed while it cannot read its config);
+  outside a board task, silent with a ``context-unavailable`` shadow line.
 
 Shadow first. ``enforce`` defaults to ``false``: the hook appends the decision
 it *would* have returned to ``<state_dir>/pre-verify-shadow.log`` (exactly one
 line per turn, never a directive), so false positives can be measured across
 real cards before a nudge is allowed to reach a worker. Only ``enforce: true``
 in the plugin config (or ``enforce`` in the shared ``worktree-gate.yaml``)
-returns a message.
+returns a message; the shared value is re-read every turn, so fixing the file
+takes effect without a restart. When the shared config is unreadable, a host
+``enforce`` override still wins; otherwise enforcement is treated as true for
+that turn so the ``CONFIG_INVALID`` directive reaches the worker.
 
 The gate reads only the payload keys the host sends - ``session_id``,
 ``platform``, ``model``, ``coding``, ``attempt``, ``final_response``,
@@ -98,13 +105,14 @@ NO_CHANGES = "no-changes"
 NOT_CODING = "not-coding"
 CONTEXT_UNAVAILABLE = "context-unavailable"
 EVIDENCE_UNREADABLE = "evidence-unreadable"
+CONFIG_INVALID = "config-invalid"
 
 
 @dataclass(frozen=True)
 class GateConfig:
-    """The one switch that decides whether a decision may reach the worker."""
+    """Host plugin override for enforcement, or None to follow the shared config per turn."""
 
-    enforce: bool = False
+    enforce: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +158,10 @@ class _Unavailable(Exception):
     """Context could not be resolved; the turn is not gated and the reason is logged."""
 
 
+class _ConfigInvalid(Exception):
+    """The shared ``worktree-gate.yaml`` is unreadable or malformed."""
+
+
 _CONFIG = GateConfig()
 
 
@@ -181,6 +193,7 @@ def on_pre_verify(
     except Exception as exc:  # pragma: no cover - the hook must never raise
         LOGGER.warning("worktree-gate pre_verify failed: %s", exc)
         return None
+    enforced = _enforce_now()
     try:
         _append_shadow(
             {
@@ -198,13 +211,13 @@ def on_pre_verify(
                 "missing": list(decision.missing),
                 "stale": list(decision.stale),
                 "would": decision.would,
-                "enforce": _CONFIG.enforce,
+                "enforce": enforced,
                 "note": decision.note,
             }
         )
     except Exception as exc:  # pragma: no cover - logging is best effort
         LOGGER.warning("worktree-gate pre_verify shadow log failed: %s", exc)
-    if not _CONFIG.enforce or decision.action == "":
+    if not enforced or decision.action == "":
         return None
     return decision.directive()
 
@@ -217,6 +230,8 @@ def decide(*, coding: bool, changed: Sequence[str], env: Mapping[str, str] | Non
         return Decision(code=NOT_CODING, note="coding posture is false for this platform")
     try:
         context = _context(env)
+    except _ConfigInvalid as exc:
+        return _config_invalid_decision(str(exc), len(changed), env)
     except _Unavailable as exc:
         return Decision(code=CONTEXT_UNAVAILABLE, note=str(exc), changed=len(changed))
     try:
@@ -279,6 +294,27 @@ def decide(*, coding: bool, changed: Sequence[str], env: Mapping[str, str] | Non
     )
 
 
+def _config_invalid_decision(detail: str, changed: int, env: Mapping[str, str] | None) -> Decision:
+    """Fail closed inside a board task when the shared config cannot be read."""
+    source = env if env is not None else _environ()
+    board = str(source.get("HERMES_KANBAN_BOARD") or "").strip()
+    task = str(source.get("HERMES_KANBAN_TASK") or "").strip()
+    if not board or not task:
+        return Decision(code=CONTEXT_UNAVAILABLE, note=detail, changed=changed)
+    return Decision(
+        code=CONFIG_INVALID,
+        action="continue",
+        message=(
+            f"worktree-gate: shared config cannot be read: {detail}. Fix the reported key before claiming this "
+            "turn is verified; the pre_verify gate cannot read receipts until the config parses."
+        ),
+        note=detail,
+        changed=changed,
+        board=board,
+        task=task,
+    )
+
+
 def _continue_message(context: Context, missing: Sequence[str], stale: Mapping[str, str], changed: int) -> str:
     """Name the missing/stale preset and the one command that fixes it."""
     parts: list[str] = []
@@ -308,7 +344,10 @@ def _verify_command(context: Context, preset: str) -> str:
 def _context(env: Mapping[str, str] | None = None) -> Context:
     source = env if env is not None else _environ()
     root = config.hermes_root()
-    settings = config.load_settings(root=root)
+    try:
+        settings = config.load_settings(root=root)
+    except ContractError as exc:
+        raise _ConfigInvalid(str(exc)) from exc
     board = str(source.get("HERMES_KANBAN_BOARD") or "").strip()
     if not board:
         raise _Unavailable("no board: HERMES_KANBAN_BOARD is unset")
@@ -433,7 +472,10 @@ def _task_receipts(dirs: Iterable[Path], board: str, task: str) -> list[Path]:
 
 
 def _receipt_key(context: Context) -> bytes:
-    settings = config.load_settings(root=context.root)
+    try:
+        settings = config.load_settings(root=context.root)
+    except ContractError as exc:
+        raise _Unavailable(str(exc)) from exc
     path = Path(settings.evidence_key_file).expanduser() if settings.evidence_key_file else None
     candidate = path or (context.state_dir / evidence.RECEIPT_KEY_NAME)
     try:
@@ -469,16 +511,33 @@ def _read_receipts(
     return passed, stale, tampered
 
 
+def _shadow_state_dir() -> Path:
+    try:
+        return config.load_settings().state_dir
+    except ContractError:
+        return config.resolve_state_dir(_environ(), {}, config.hermes_root())
+
+
 def _append_shadow(line: Mapping[str, Any]) -> None:
     """One JSON line per turn, appended to ``<state_dir>/pre-verify-shadow.log``."""
-    settings = config.load_settings()
-    path = Path(settings.state_dir) / SHADOW_LOG_NAME
+    path = Path(_shadow_state_dir()) / SHADOW_LOG_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(dict(line), sort_keys=True) + "\n")
 
 
-def _resolve_enforce(ctx: Any) -> bool:
+def _enforce_now() -> bool:
+    """Resolve enforcement for this turn so a fixed shared config takes effect at once."""
+    if _CONFIG.enforce is not None:
+        return _CONFIG.enforce
+    try:
+        return config.load_settings().enforce
+    except ContractError:
+        # Unreadable shared config: fail closed so the CONFIG_INVALID directive reaches the worker.
+        return True
+
+
+def _resolve_enforce(ctx: Any) -> bool | None:
     getter = getattr(ctx, "get_config", None)
     if getter is not None:
         try:
@@ -488,16 +547,17 @@ def _resolve_enforce(ctx: Any) -> bool:
         if value is not None:
             return config.truthy(value)
     try:
-        return config.load_settings().enforce
+        config.load_settings()
     except ContractError as exc:
-        # Never let a broken shared config unload the plugin: fail closed on the
-        # hook switch and say so, rather than silently dropping enforcement.
+        # Never let a broken shared config unload the plugin: keep the gate command
+        # and hook registered; each turn will report CONFIG_INVALID and fail closed
+        # on enforce until the file parses again, then follow the file's own value.
         LOGGER.warning(
-            "worktree-gate: shared config unreadable (%s); keeping pre_verify registered "
-            "and treating enforce as true until it is fixed",
+            "worktree-gate: shared config unreadable (%s); keeping the gate command and pre_verify hook "
+            "registered; pre_verify will report CONFIG_INVALID and fail closed on enforce while the file is broken",
             exc,
         )
-        return True
+    return None
 
 
 def _environ() -> Mapping[str, str]:

@@ -30,11 +30,13 @@ always reaped, and pipes are drained until closed or bounded by the grace
 window. Children of ``cleanup_hooks`` are supervised the same way.
 
 Output: stdout and stderr are drained concurrently (``selectors`` on POSIX,
-reader threads on Windows), written to ``stdout.log`` / ``stderr.log`` inside
-the run's evidence directory, and truncated at ``max_capture_bytes`` per stream
-(the rest is still read and dropped, so a chatty preset cannot deadlock on a
-full pipe). Both paths are returned in :attr:`Result.output_paths` so a receipt
-can point at them.
+reader threads on Windows), written inside the run's evidence directory and
+truncated at ``max_capture_bytes`` per stream (the rest is still read and
+dropped, so a chatty preset cannot deadlock on a full pipe). The first attempt
+writes ``stdout.log`` / ``stderr.log``; each retry writes its own
+``stdout.<n>.log`` / ``stderr.<n>.log`` so no attempt overwrites another, and
+:attr:`Result.output_paths` points at the final attempt's logs with
+:attr:`Result.attempts` recording how many ran.
 """
 
 from __future__ import annotations
@@ -86,6 +88,7 @@ class Result:
     output_paths: tuple[Path, Path]
     evidence_dir: Path
     cleanup: tuple[str, ...] = ()
+    attempts: int = 1
 
 
 def host_lock_path(state_dir: Path | str) -> Path:
@@ -230,12 +233,12 @@ def _run(
 ) -> Result:
     try:
         repo = repo_root.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ContractError("WORKTREE_MISSING", str(repo_root)) from exc
     candidate = repo / preset.workdir if preset.workdir else repo
     try:
         cwd = candidate.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ContractError("WORKTREE_MISSING", str(candidate)) from exc
     if not cwd.is_relative_to(repo):
         raise ContractError(
@@ -249,7 +252,11 @@ def _run(
     child_env = _child_env(preset, run_dir, env=env, extra_safe_env=extra_safe_env, profile=profile)
 
     attempts = max(1, preset.max_attempts)
-    for _attempt in range(1, attempts + 1):
+    attempts_run = 0
+    for index in range(1, attempts + 1):
+        attempts_run = index
+        suffix = "" if index == 1 else f".{index}"
+        out_path, err_path = run_dir / f"stdout{suffix}.log", run_dir / f"stderr{suffix}.log"
         exit_code, timed_out = _supervise(
             preset.command,
             cwd=cwd,
@@ -288,4 +295,5 @@ def _run(
         output_paths=(out_path, err_path),
         evidence_dir=run_dir,
         cleanup=tuple(cleanup),
+        attempts=attempts_run,
     )
