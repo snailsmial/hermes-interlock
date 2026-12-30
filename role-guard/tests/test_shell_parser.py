@@ -244,3 +244,31 @@ def test_sed_in_place_option_order_and_copy_destinations():
     assert write_targets("sed -e s/a/b/ -i RG") == ["RG"]
     assert copy_destination(argv("cp --target-directory=/tmp/dst x/RG")) == ["/tmp/dst/RG"]
     assert copy_destination(argv("cp x/RG y /root/")) == ["/root/RG", "/root/y"]
+
+
+def test_double_paren_subshell_is_not_arithmetic_without_double_close():
+    assert segments("((echo a); git push)") == ["((echo a)", "git push)"]
+    assert segments("((echo a) && git push)") == ["((echo a)", "git push)"]
+    assert segments("((echo a)\ngit push)") == ["((echo a)", "git push)"]
+    assert segments("$((echo a); git push)") == ["$((echo a)", "git push)"]
+    assert segments("((echo a); export HERMES_X=1)") == ["((echo a)", "export HERMES_X=1)"]
+    assert write_targets("((echo a); echo x > RG)") == ["RG"]
+    assert write_targets("$((echo a); echo x > RG)") == ["RG"]
+    assert segments("echo $((1<<2))\ngit push") == ["echo $((1<<2))", "git push"]
+
+
+def test_rsync_times_and_clustered_copy_target_options():
+    assert copy_destination(argv("rsync -t src/role-guard.yaml /root/")) == ["/root/role-guard.yaml"]
+    assert copy_destination(argv("cp -vt /root x/RG")) == ["/root/RG"]
+    assert copy_destination(argv("cp -v -t /root x/RG")) == ["/root/RG"]
+
+
+def test_sed_address_flags_on_either_address_detect_writes():
+    assert sed_script_writes(argv("sed '/x/I,/y/w out' f")) is True
+    assert sed_script_writes(argv("sed '1,/y/Iw out' f")) is True
+
+
+def test_shell_heredoc_with_trailing_separator_is_parsed():
+    assert "git push" in segments("bash <<'EOF' || exit 1\ngit push\nEOF")
+    assert "git push" in segments("bash <<'EOF' && exit 1\ngit push\nEOF")
+    assert "git push" in segments("bash <<'EOF'; exit 1\ngit push\nEOF")

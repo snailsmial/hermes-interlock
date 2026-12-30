@@ -566,3 +566,150 @@ def test_bash_heredoc_body_commands_are_checked(host):
     target = str(root / "role-guard.yaml")
     write_cmd = f"bash <<'EOF'\ncp x {target}\nEOF"
     assert pol.evaluate("terminal", {"command": write_cmd}, "default").code == "CONTROL_WRITE"
+
+
+# ------------------------------------------------------------------- round 3
+@pytest.mark.parametrize(
+    "command",
+    (
+        "((echo a); git push)",
+        "((echo a) && git push)",
+        "((echo a)\ngit push)",
+        "$((echo a); git push)",
+        "$((echo a) && git push)",
+        "$((echo a)\ngit push)",
+    ),
+)
+def test_double_paren_subshell_hides_nothing_from_push_gate(host, command):
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "((echo a); echo x > {target})",
+        "((echo a) && echo x > {target})",
+        "((echo a)\necho x > {target})",
+        "$((echo a); echo x > {target})",
+        "$((echo a) && echo x > {target})",
+        "$((echo a)\necho x > {target})",
+    ),
+)
+def test_double_paren_subshell_hides_nothing_from_control_write(host, command):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    command = command.format(target=root / "role-guard.yaml")
+    assert pol.evaluate("terminal", {"command": command}, "default").code == "CONTROL_WRITE", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "((echo a); rm -rf src)",
+        "((echo a) && rm -rf src)",
+        "((echo a)\nrm -rf src)",
+        "$((echo a); rm -rf src)",
+        "$((echo a) && rm -rf src)",
+        "$((echo a)\nrm -rf src)",
+    ),
+)
+def test_double_paren_subshell_hides_nothing_from_reviewer(host, command):
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "((echo a); export HERMES_X=1)",
+        "((echo a) && export HERMES_X=1)",
+        "((echo a)\nexport HERMES_X=1)",
+        "$((echo a); export HERMES_X=1)",
+        "$((echo a) && export HERMES_X=1)",
+        "$((echo a)\nexport HERMES_X=1)",
+    ),
+)
+def test_double_paren_subshell_hides_nothing_from_env_guard(host, command):
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE", command
+
+
+def test_operator_recursive_delete_of_kanban_boards_and_root_parent_is_denied(host):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    targets = (root / "kanban" / "boards", root / "kanban" / "boards" / "demo", root.parent)
+    for target in targets:
+        for command in (f"rm -rf {target}", f"mv {target} /tmp/q"):
+            assert pol.evaluate("terminal", {"command": command}, "default").code == "CONTROL_WRITE", command
+
+
+@pytest.mark.parametrize("tool", ("mcp__trello__archive_list", "mcp__db__drop_view"))
+def test_mcp_nonleading_or_unlisted_verbs_are_not_reads(host, tool):
+    pol = make_role_policy(host)
+    assert pol.evaluate(tool, {}, "reviewer").code == "UNKNOWN_TOOL", tool
+
+
+@pytest.mark.parametrize("tool", ("mcp__fs__list_files", "mcp__fs__get_file_info"))
+def test_mcp_leading_read_verbs_still_pass_restricted_roles(host, tool):
+    pol = make_role_policy(host)
+    assert pol.evaluate(tool, {"path": "src/app.py"}, "reviewer").allowed, tool
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_copy_destination_resolves_env_tilde_and_workdir_directories(tmp_path, profile):
+    root, ws, env = _home_host(tmp_path)
+    (ws / "x").mkdir()
+    (root / "sub").mkdir()
+    pol = make_role_policy((root, ws, env))
+    for command, workdir in (
+        ("cp x/role-guard.yaml $HERMES_HOME", str(ws)),
+        ("cp x/role-guard.yaml ~/.hermes", str(ws)),
+        ("cp x/role-guard.yaml sub", str(root)),
+    ):
+        args = {"command": command, "workdir": workdir}
+        assert pol.evaluate("terminal", args, profile).code == "CONTROL_WRITE", (command, workdir)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_copy_destination_rsync_times_and_clustered_target_option(host, profile):
+    root, ws, _env = host
+    (ws / "x").mkdir()
+    pol = make_role_policy(host)
+    source = str(ws / "x" / "role-guard.yaml")
+    for command in (f"rsync -t {source} {root}/", f"cp -vt {root} {source}"):
+        assert pol.evaluate("terminal", {"command": command}, profile).code == "CONTROL_WRITE", command
+
+
+def test_shell_heredoc_with_trailing_separator_is_parsed(host):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    assert (
+        pol.evaluate("terminal", {"command": "bash <<'EOF' || exit 1\ngit push\nEOF"}, "builder").code == "PUSH_BLOCKED"
+    )
+    target = str(root / "role-guard.yaml")
+    write_cmd = f"bash <<'EOF' || exit 1\ncp x {target}\nEOF"
+    assert pol.evaluate("terminal", {"command": write_cmd}, "default").code == "CONTROL_WRITE"
+
+
+def test_operator_can_delete_plugin_without_gate_code_but_not_one_with_it(host):
+    root, _ws, _env = host
+    plain = root / "plugins" / "plain"
+    plain.mkdir()
+    gate_dir = root / "plugins" / "custom"
+    (gate_dir / "worktree_gate").mkdir(parents=True)
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": f"rm -rf {plain}"}, "default").allowed
+    assert pol.evaluate("terminal", {"command": f"rm -rf {gate_dir}"}, "default").code == "CONTROL_CODE"
+
+
+def test_allowed_tools_opens_write_like_mcp_with_generic_argument(host):
+    root, _ws, _env = host
+    spec = {**ROLE_CONFIG["roles"]["orchestrator"], "allowed_tools": ["mcp__slack__send_message"]}
+    pol = make_role_policy(host, roles=_roles(orchestrator=spec))
+    assert pol.evaluate("mcp__slack__send_message", {"to": "bob", "text": "hi"}, "orchestrator").allowed
+    protected = str(root / "role-guard.yaml")
+    assert (
+        pol.evaluate("mcp__slack__send_message", {"to": protected, "text": "hi"}, "orchestrator").code
+        == "CONTROL_WRITE"
+    )

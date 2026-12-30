@@ -208,7 +208,6 @@ _CONTROL_DESCENDANT_PROBES = (
     "SOUL.md",
     "plugins/role-guard/policy.py",
     "plugins/worktree-gate/policy.py",
-    "worktree_gate/policy.py",
     "bin/hermes-gate",
     "scripts/orchestration_control.py",
 )
@@ -224,6 +223,7 @@ _ABSOLUTE_PROBE_SUFFIXES = tuple(
         (
             *_CONTROL_DESCENDANT_PROBES,
             *_CONTRACT_PARENT_PROBES,
+            "worktree_gate/policy.py",
             "kanban/orchestration.json",
             "bin/orchestration-preflight",
             "scripts/orchestration_guard.py",
@@ -302,7 +302,7 @@ def tool_kind(tool_name: str) -> tuple[str, str]:
         return "write", suffix
     if token_set & _MCP_ACTION_WORDS:
         return "write", suffix
-    if suffix in READ_TOOLS or bool(token_set & set(MCP_READ_WORDS)):
+    if tokens and tokens[0] in MCP_READ_WORDS and not (token_set & (set(MCP_WRITE_WORDS) | _MCP_ACTION_WORDS)):
         return "read", suffix
     return "mcp", suffix
 
@@ -1355,9 +1355,33 @@ class Policy:
                 bases.append(candidate)
         return bases
 
+    def _recursive_parent_hit(self, path: str, patterns: Iterable[re.Pattern[str]]) -> str:
+        """A protected path at or below a recursive delete/move target."""
+        bases = self._probe_roots()
+        for base in bases:
+            for suffix in _ABSOLUTE_PROBE_SUFFIXES:
+                candidate = _norm(_PATH.join(base, suffix))
+                if _under(candidate, path):
+                    hit = self._match(patterns, candidate)
+                    if hit:
+                        return hit
+        for base in bases:
+            kanban = _norm(_PATH.join(base, "kanban"))
+            if _under(path, kanban):
+                for suffix in ("orchestration.json", "boards/board/orchestration.json"):
+                    candidate = _norm(_PATH.join(path, suffix))
+                    hit = self._match(patterns, candidate)
+                    if hit:
+                        return hit
+        return ""
+
     def _control_hit(self, path: str, patterns: Iterable[re.Pattern[str]], recursive: bool = False) -> str:
         if self.in_scratch(path) or self.in_workspace(path):
             return ""
+        if recursive:
+            hit = self._recursive_parent_hit(path, patterns)
+            if hit:
+                return hit
         hermes_home = self.env.get("HERMES_HOME", "")
         home_canonical = self._canonical_path(hermes_home) if hermes_home else ""
         if not _under(path, self._root_canonical) and not (home_canonical and _under(path, home_canonical)):
@@ -1367,9 +1391,7 @@ class Policy:
             return hit
         if recursive:
             probes = list(_CONTROL_DESCENDANT_PROBES)
-            if _under(self._root_canonical, path):
-                probes.extend(_CONTRACT_PARENT_PROBES)
-            elif _under(path, self._root_canonical):
+            if _under(path, self._root_canonical):
                 rel = _norm(_PATH.relpath(path, self._root_canonical))
                 parts = [part for part in rel.split("/") if part not in ("", ".")]
                 if parts == ["profiles"] or (len(parts) == 2 and parts[0] == "profiles"):
@@ -1379,13 +1401,11 @@ class Policy:
                 hit = self._match(patterns, candidate)
                 if hit:
                     return hit
-            for base in self._probe_roots():
-                for suffix in _ABSOLUTE_PROBE_SUFFIXES:
-                    candidate = _norm(_PATH.join(base, suffix))
-                    if _under(candidate, path):
-                        hit = self._match(patterns, candidate)
-                        if hit:
-                            return hit
+            if os.path.exists(_PATH.join(path, "worktree_gate")):
+                candidate = _norm(_PATH.join(path, "worktree_gate", "policy.py"))
+                hit = self._match(patterns, candidate)
+                if hit:
+                    return hit
         return ""
 
     def _write_entries(self, tool_name: str, args: Mapping[str, Any]) -> list[tuple[str, bool]]:
@@ -1410,7 +1430,12 @@ class Policy:
             if not command:
                 return entries
             windows = _PATH is ntpath
-            for target in sh.write_targets(command, windows=windows):
+
+            def resolve_directory(raw: str) -> bool:
+                canonical = self._canonical_path(raw, base=base)
+                return bool(canonical) and os.path.isdir(canonical)
+
+            for target in sh.write_targets(command, windows=windows, is_directory=resolve_directory):
                 canonical = self._canonical_path(target, base=base)
                 if canonical and not any(path == canonical for path, _rec in entries):
                     entries.append((canonical, False))
@@ -1718,6 +1743,15 @@ class Policy:
                     f"{profile} role {role.name!r} may not call write-like tool {tool_name!r} without a "
                     "recognisable target path; allow it in allowed_tools.",
                 )
+            if kind == "write" and tool_name.startswith("mcp__") and self._tool_allowed(role, tool_name, suffix):
+                for path, recursive in entries:
+                    hit = self._control_hit(path, self._worker, recursive)
+                    if hit:
+                        return _deny(
+                            "CONTROL_WRITE",
+                            f"{path} matches worker-protected pattern {hit!r}.",
+                        )
+                return Decision()
             denial = self._check_role_paths(entries, mode, role, profile, args, shell=False)
             if denial:
                 return denial

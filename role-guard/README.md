@@ -50,7 +50,7 @@ role_overrides:
 | `allow_push` | default `false`; `git push` needs an explicit opt-in. The subcommand is parsed past env prefixes, wrappers (`env`, `command`, `time`), grouping/subshell keywords, `.exe` suffixes and global options, so `FOO=1 git push`, `env git push`, `(git push)`, `git.exe push` and `git -c k=v push` are all the same push. Not allowed together with `mode: readonly` |
 | `worktree_boundary` | default `true`; writes and `workdir` stay inside `HERMES_KANBAN_WORKSPACE` |
 | `allowed_runners` | `binary -> [subcommand...]`; when set, only those binaries run in a shell (an explicit `allow_push: true` still wins for `git push`). A malformed value (a list, a string, a non-list subcommand, empty item) is `CONFIG_INVALID`. An empty list allows nothing; `"*"` is required to allow every subcommand |
-| `allowed_tools` | host/MCP tool names (fnmatch patterns allowed) that a restricted role (`readonly`, `docs_only`, `scratch_only`) may call in addition to the known read-only/board tools. Used for unknown tools and native mutators; it does not reopen file, shell, code or contract rules |
+| `allowed_tools` | host/MCP tool names (fnmatch patterns allowed) that a restricted role (`readonly`, `docs_only`, `scratch_only`) may call in addition to the known read-only/board tools. Used for unknown tools, native mutators and write-like MCP tools (for an allowed MCP write tool the role's mode/scratch/boundary path checks are skipped, so e.g. `send_message {"to": "bob"}` is allowed, while tier-1 contract checks and worker-control patterns still apply); it does not reopen file, shell or code rules |
 
 Booleans are parsed, not coerced: `allow_push: "false"` (a quoted YAML string) is
 a deny, and anything that is not a boolean spelling is `CONFIG_INVALID`. List
@@ -91,12 +91,19 @@ action word makes the tool write-like even when another word looks read-like
 checks (tier 1 included, so an MCP write to a contract file is `CONTROL_WRITE`
 even for operators and reviewers), shell-like suffixes run the shell checks
 (push gate, env overrides, write targets, runner allowlist), and read-like
-suffixes run the path-read checks. Path-like arguments are collected recursively
-from any depth (`path`, `old_path`, `new_path`, `target_file`, `uri` including
-`file://`, list/mapping containers). For restricted roles, a write-like MCP tool
-with no recognised target path is denied `UNKNOWN_WRITE_TARGET` unless
-`allowed_tools` lists it. Native mutators `process_manage`, `skill_manage` and
-`cronjob_manage` are `MUTATING_TOOL` for restricted roles.
+suffixes run the path-read checks. A suffix counts as read-like only when its
+**first** word is a read word and no word is a write or action word; anything
+else (`archive_list`, `drop_view`) falls through to `UNKNOWN_TOOL` for
+restricted roles and can be opened with `allowed_tools`. Path-like arguments are
+collected recursively from any depth (`path`, `old_path`, `new_path`,
+`target_file`, `uri` including `file://`, list/mapping containers). For
+restricted roles, a write-like MCP tool with no recognised target path is denied
+`UNKNOWN_WRITE_TARGET` unless `allowed_tools` lists it; an `allowed_tools`
+match on a write-like MCP tool skips the role's mode/scratch/boundary path
+checks for that call (so a non-path argument such as `to` is not read as a
+file), but tier-1 contract checks and worker-control patterns still apply.
+Native mutators `process_manage`, `skill_manage` and `cronjob_manage` are
+`MUTATING_TOOL` for restricted roles.
 
 For `readonly`, `docs_only` and `scratch_only`, **any tool not known to be
 read-only/board-safe is denied by default with `UNKNOWN_TOOL`**. Add a name or
@@ -196,20 +203,28 @@ roots and the current workspace.
 `>/dev/null` are not writes, `sed -n` reads, only `sed -i` writes (options may
 appear in any order, including after the script), and only the destination of
 `cp`/`mv` counts (one destination per source, including `-t`/`--target-directory`
-and directory copies). It parses every simple command in a chain (after
-assignments, wrappers, shell keywords and grouping), understands quoted and
-escaped redirect targets, `tee`/`sed -i` operands, `dd of=`, directory copy
-destinations, `rm`/`mv`/`unlink` targets and recursive deletes of parents of
-protected paths (probing root-, profile- and home-relative protected locations
-below the deleted path, so `<root>/bin`, `<root>/scripts` and `<root>/kanban`
-are caught). `sed` addresses with `I`/`M` flags before a write command
-(`/x/Iw out`) count as writes. `<<` inside `$((...))` or `((...))` arithmetic is
-not a heredoc; non-shell heredoc bodies are skipped so body text cannot hide a
-later command, while a heredoc read by a shell interpreter (`bash <<'EOF'`, `sh`,
-…) has its body parsed as shell text, and a missing heredoc terminator leaves
-the remaining lines parsed as commands. It is still a parser, not a sandbox:
-command substitution, `sh -c` strings and code run by interpreters remain
-best-effort limits.
+for the tools that support it and directory copies; a directory destination is
+resolved through `~`, `$VAR` and the shell `workdir`, and clustered options such
+as `cp -vt DIR` are understood, while `rsync -t` means "keep times"). It parses
+every simple command in a chain (after assignments, wrappers, shell keywords and
+grouping), understands quoted and escaped redirect targets, `tee`/`sed -i`
+operands, `dd of=`, directory copy destinations, `rm`/`mv`/`unlink` targets and
+recursive deletes of parents of protected paths (probing root-, profile- and
+home-relative protected locations below the deleted path, kanban board
+`orchestration.json` manifests, and parents of the Hermes root, so
+`<root>/bin`, `<root>/scripts`, `<root>/kanban/boards` and the root's parent are
+caught). A nested `<plugin>/worktree_gate` probe is only treated as protected
+code when that directory exists, so operators can still delete unrelated
+plugins. `sed` addresses with `I`/`M` flags before a write command
+(`/x/Iw out`, `/x/I,/y/Iw out`) count as writes. `<<` inside arithmetic is not a
+heredoc only when `((` closes with `))`; an unpaired `((` is parsed as ordinary
+grouping, so `((echo a); git push)` is two commands. Non-shell heredoc bodies
+are skipped so body text cannot hide a later command, while a heredoc read by a
+shell interpreter on its opening line (`bash <<'EOF'`, `bash <<'EOF' || exit 1`,
+`sh`, …) has its body parsed as shell text, and a missing heredoc terminator
+leaves the remaining lines parsed as commands. It is still a parser, not a
+sandbox: command substitution, `sh -c` strings and code run by interpreters
+remain best-effort limits.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the
