@@ -492,17 +492,59 @@ def render_host(host: Host) -> str:
     return "\n".join(_host_summary(host))
 
 
-def _placement_lines(hermes_root: Path, mappings: Mapping[str, Sequence[str]]) -> list[str]:
+def _read_optional(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _contract_present(contract: str, actual: str) -> bool:
+    stripped = contract.strip()
+    return bool(stripped) and stripped in actual
+
+
+def _placement_lines(
+    hermes_root: Path,
+    mappings: Mapping[str, Sequence[str]],
+    planned_roles: Sequence[str],
+) -> list[str]:
     lines = [
         "profile contract placement (the host loads <HERMES_HOME>/SOUL.md, not "
-        ".agents/<role>/SOUL.md; copy each mapped contract and never overwrite an "
+        ".agents/<role>/SOUL.md; follow each printed step and never overwrite an "
         "existing profile SOUL.md):"
     ]
+    planned = set(planned_roles)
     for role in sorted(mappings):
         source = _role_contract_source(hermes_root, role)
+        source_text = _read_optional(source)
+        available = source_text is not None or role in planned
+        contract = source_text if source_text is not None else scaffold.render_soul(role)
         for profile in mappings[role]:
             destination = profile_soul_path(hermes_root, profile)
-            lines.append(f"  {role} -> {profile}: copy {source} to {destination}")
+            label = f"  {role} -> {profile}: "
+            if not available:
+                lines.append(
+                    f"{label}contract source {source} is missing "
+                    f"(not scaffolded by --roles; re-run with --roles {role})"
+                )
+                continue
+            if not _path_present(destination):
+                lines.append(f"{label}copy {source} to {destination}")
+                continue
+            actual = _read_optional(destination) if destination.exists() else None
+            if actual is None:
+                lines.append(
+                    f"{label}cannot read {destination}; merge {source} into it by hand "
+                    "(keep the existing content, never overwrite)"
+                )
+            elif _contract_present(contract, actual):
+                lines.append(f"{label}{destination} already contains the {role} contract; nothing to do")
+            else:
+                lines.append(
+                    f"{label}{destination} exists without the {role} contract; merge {source} into it "
+                    "(keep the existing content; append the contract text, never overwrite)"
+                )
     return lines
 
 
@@ -510,7 +552,7 @@ def render_plan(plan: InitPlan, apply: bool) -> str:
     lines = _host_summary(plan.host)
     lines.extend(_mapping_summary(plan))
     lines.append("")
-    lines.extend(_placement_lines(plan.host.config_path.parent, plan.mappings))
+    lines.extend(_placement_lines(plan.host.config_path.parent, plan.mappings, plan.roles))
     lines.append("")
     config_path = plan.host.config_path
     if apply:
@@ -551,22 +593,33 @@ def _profile_soul_check(hermes_root: Path, mappings: Mapping[str, Sequence[str]]
     for role in sorted(mappings):
         if role not in scaffold.ROLE_MODES:
             continue
-        expected = scaffold.render_soul(role)
         source = _role_contract_source(hermes_root, role)
+        source_text = _read_optional(source)
+        contract = source_text if source_text is not None else scaffold.render_soul(role)
+        contract_label = str(source) if source_text is not None else f"the bundled {role} role contract"
         for profile in mappings[role]:
             destination = profile_soul_path(hermes_root, profile)
             if not _path_present(destination):
-                missing.append(f"{profile}: copy {source} to {destination}")
+                if source_text is None:
+                    missing.append(
+                        f"{profile}: missing role contract source {source} "
+                        f"(run `hermes flow init --apply --roles {role}`)"
+                    )
+                else:
+                    missing.append(f"{profile}: copy {source} to {destination}")
                 continue
             try:
                 actual = destination.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 unreadable.append(f"{profile}: cannot read {destination}")
                 continue
-            if actual == expected:
+            if _contract_present(contract, actual):
                 matched += 1
             else:
-                differing.append(f"{profile}: {destination} differs from {source}; merge by hand (never overwritten)")
+                differing.append(
+                    f"{profile}: {destination} differs from {contract_label}; "
+                    f"merge the {role} contract into it by hand, keeping its existing content (never overwritten)"
+                )
     issues = missing + differing + unreadable
     if issues:
         return Check("profile SOUL.md", False, "; ".join(issues), blocking=False)
@@ -574,7 +627,7 @@ def _profile_soul_check(hermes_root: Path, mappings: Mapping[str, Sequence[str]]
         return Check(
             "profile SOUL.md",
             True,
-            f"{matched} mapped profile(s) match their role contract",
+            f"{matched} mapped profile(s) contain their role contract",
             blocking=False,
         )
     return Check("profile SOUL.md", False, "no mapped role contract to verify", blocking=False)

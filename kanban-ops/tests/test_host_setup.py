@@ -737,7 +737,9 @@ def test_cli_apply_never_creates_or_overwrites_profile_soul(tmp_path, monkeypatc
     assert not (root / "profiles" / "ops" / "SOUL.md").exists()
     source = root / ".agents" / "builder" / "SOUL.md"
     assert source.is_file()
-    assert f"builder -> shop: copy {source} to {existing}" in out
+    assert f"copy {source} to {existing}" not in out
+    assert f"builder -> shop: {existing} exists without the builder contract" in out
+    assert f"merge {source} into it" in out
 
 
 def test_following_printed_copy_step_puts_role_contract_in_profile_soul(tmp_path, monkeypatch, capsys):
@@ -817,6 +819,112 @@ def test_profile_soul_check_is_marked_nonblocking(tmp_path):
     checks = {check.name: check for check in host_setup.check_items(host)}
     assert checks["profile SOUL.md"].blocking is False
     assert checks["profile SOUL.md"].ready is False
+
+
+@pytest.mark.parametrize("profile", ["shop", "default"])
+def test_seeded_profile_soul_prints_merge_step_and_merged_file_is_ready(tmp_path, monkeypatch, capsys, profile):
+    import kanban_ops_plugin as plugin
+    import scaffold
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    destination = root / "SOUL.md" if profile == "default" else root / "profiles" / profile / "SOUL.md"
+    seeded = "# Default persona\nYou are Hermes.\n"
+    destination.write_text(seeded, encoding="utf-8")
+    if profile == "default":
+        mapped = ["--map", "builder=default", "--operator", "shop", "--operator", "ops"]
+    else:
+        mapped = _mapped_args()
+    args = _init_args(root, project, *mapped)
+    source = root / ".agents" / "builder" / "SOUL.md"
+
+    code = plugin.main(args)
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert f"{profile}: copy {source} to {destination}" not in out
+    assert f"builder -> {profile}: {destination} exists without the builder contract" in out
+    assert f"merge {source} into it" in out
+    assert destination.read_text(encoding="utf-8") == seeded
+
+    code = plugin.main([*args, "--apply"])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert destination.read_text(encoding="utf-8") == seeded
+
+    contract = source.read_text(encoding="utf-8")
+    destination.write_text(destination.read_text(encoding="utf-8") + "\n" + contract, encoding="utf-8")
+
+    code = plugin.main(args)
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert f"builder -> {profile}: {destination} already contains the builder contract; nothing to do" in out
+
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "ready: profile SOUL.md" in out
+    assert "result: ready" in out
+    merged = destination.read_text(encoding="utf-8")
+    assert merged.startswith(seeded)
+    assert scaffold.render_soul("builder") in merged
+
+
+def test_profile_soul_check_accepts_merged_contract_and_tracks_source_edits(tmp_path):
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / host_setup.CONFIG_FILENAME).write_text(
+        host_setup.render_config({"builder": ("shop",)}, ("default", "ops")),
+        encoding="utf-8",
+    )
+    source = root / ".agents" / "builder" / "SOUL.md"
+    source.parent.mkdir(parents=True)
+    contract = "custom contract line\n"
+    source.write_text(contract, encoding="utf-8")
+    destination = root / "profiles" / "shop" / "SOUL.md"
+    destination.parent.mkdir(parents=True)
+    destination.write_text("persona\n\n" + contract + "\ntrailer\n", encoding="utf-8")
+    host = _host(
+        config_path=root / host_setup.CONFIG_FILENAME,
+        config_exists=True,
+        profiles=("default", "ops", "shop"),
+    )
+    checks = {check.name: check for check in host_setup.check_items(host)}
+    assert checks["profile SOUL.md"].ready is True
+    assert "contain" in checks["profile SOUL.md"].reason
+
+    destination.write_text("persona\n\ndifferent contract\n", encoding="utf-8")
+    checks = {check.name: check for check in host_setup.check_items(host)}
+    assert checks["profile SOUL.md"].ready is False
+    assert str(source) in checks["profile SOUL.md"].reason
+    assert "differs from" in checks["profile SOUL.md"].reason
+
+
+def test_placement_flags_missing_source_when_mapped_role_is_not_scaffolded(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    code = plugin.main(
+        _init_args(
+            root,
+            project,
+            "--map",
+            "builder=shop",
+            "--map",
+            "reviewer=ops",
+            "--operator",
+            "default",
+        )
+    )
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    missing = root / ".agents" / "reviewer" / "SOUL.md"
+    assert f"copy {missing}" not in out
+    assert f"reviewer -> ops: contract source {missing} is missing" in out
 
 
 def test_readme_documents_why_windows_stays_gated():

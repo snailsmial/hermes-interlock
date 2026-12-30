@@ -131,9 +131,12 @@ the root `default` profile is always included. It writes
 `<hermes_root>/role-guard.yaml`,
 `<hermes_root>/.agents/<role>/SOUL.md` and `role-guard.fragment.yaml`, and a
 missing project `AGENTS.md`; it never writes profile `SOUL.md`/`config.yaml`,
-enables plugins, or runs `gate keygen` — it prints the per-mapping contract
-copy destination (`<HERMES_HOME>/SOUL.md`) and the install/keygen/enable
-commands, and `--check` adds a non-blocking `profile SOUL.md` item. Supported
+enables plugins, or runs `gate keygen` — it prints a per-mapping placement step
+for `<HERMES_HOME>/SOUL.md` (copy when absent, merge when a seeded or existing
+file lacks the contract, nothing to do when it already contains it) and the
+install/keygen/enable commands, and `--check` adds a non-blocking `profile
+SOUL.md` item that is ready once each mapped profile contains its role
+contract. Supported
 platforms are `darwin` and `linux`; `win32` stays refused until `role-guard`'s
 Windows path fixes (GH #31, GH #34 in `t_18ae6095`) and `TEMP`/`TMP` scratch
 roots land — documented in `kanban-ops/README.md`.
