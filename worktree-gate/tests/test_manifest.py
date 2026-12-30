@@ -1,4 +1,6 @@
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -323,6 +325,142 @@ def test_cli_load_board_reads_a_v1_manifest(tmp_path):
     assert loaded.schema_version == 2
     assert sorted(loaded.presets) == ["unit"]
     assert loaded.presets["unit"].serial is True
+
+
+def test_load_overlay_ignores_repository_selecting_git_env(tmp_path, monkeypatch):
+    def make_repo(name: str, command: str) -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+        overlay = repo / ".hermes" / "presets" / "demo.json"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text(json.dumps({"presets": {"lint": {"command": command}}}), encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=gate",
+                "-c",
+                "user.email=gate@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return repo
+
+    target = make_repo("target", "true")
+    other = make_repo("other", "false")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+
+    overlay = manifest.load_overlay(target, "main", "demo")
+    assert overlay is not None
+    assert overlay.data["presets"]["lint"]["command"] == "true"
+
+
+def test_manifest_digest_hashes_exact_host_and_overlay_bytes(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    overlay_path = repo / ".hermes" / "presets" / "demo.json"
+    overlay_path.parent.mkdir(parents=True)
+    overlay_path.write_text(json.dumps({"presets": {"lint": {"command": "true"}}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    host = tmp_path / "host.json"
+    host.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "board_slug": "demo",
+                "repo_root": str(repo),
+                "base_ref": "refs/heads/main",
+                "presets": {"unit": {"command": "true"}},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    host_only = manifest.load_manifest(host)
+    assert host_only.digest == "sha256:" + hashlib.sha256(host.read_bytes()).hexdigest()
+    overlay = manifest.load_overlay(repo, "refs/heads/main", "demo")
+    assert overlay is not None
+    merged = manifest.load_manifest(host, overlay=overlay)
+    assert merged.digest != host_only.digest
+
+    overlay_path.write_bytes(overlay_path.read_bytes() + b"\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "same json, different blob bytes",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    changed = manifest.load_overlay(repo, "refs/heads/main", "demo")
+    assert changed is not None
+    merged_again = manifest.load_manifest(host, overlay=changed)
+    assert merged_again.digest != merged.digest
+
+
+def test_load_overlay_refuses_unresolvable_ref_and_allows_absent_path(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    assert manifest.load_overlay(repo, "refs/heads/main", "demo") is None
+    with pytest.raises(ContractError) as exc:
+        manifest.load_overlay(repo, "refs/heads/missing", "demo")
+    assert exc.value.code == "REF_UNRESOLVED"
 
 
 def test_empty_overlay_requires_presets(tmp_path):

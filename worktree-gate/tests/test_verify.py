@@ -648,6 +648,81 @@ def test_verify_refuses_to_sign_when_the_tree_changes_during_the_run(monkeypatch
     assert list((state / "receipts").glob("*.json")) == []
 
 
+def test_verify_refuses_untracked_file_hidden_by_config(monkeypatch, tmp_path, capsys):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    subprocess.run(["git", "-C", str(repo), "config", "status.showUntrackedFiles", "no"], check=True)
+    (repo / "hidden.txt").write_text("not committed\n", encoding="utf-8")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_hidden"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "hidden.txt").is_file()
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_verify_refuses_edit_hidden_by_index_flags(monkeypatch, tmp_path, capsys, flag):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-index", flag, "main.txt"], check=True)
+    (repo / "main.txt").write_text("edited\n", encoding="utf-8")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_flagged"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "main.txt").read_text(encoding="utf-8") == "edited\n"
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_verify_refuses_when_manifest_changes_during_run(monkeypatch, tmp_path, capsys):
+    manifest_file = tmp_path / "hermes" / "kanban" / "boards" / "alpha" / "orchestration.json"
+    command = _python_command(
+        f"import pathlib; p=pathlib.Path({str(manifest_file)!r}); p.write_bytes(p.read_bytes()+bytes([10]))"
+    )
+    _home, state, _repo, _key = _setup_cli(monkeypatch, tmp_path, command=command, preset="slow")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_manifest"]) == 2
+    assert "MANIFEST_DRIFT" in capsys.readouterr().err
+    assert manifest_file.read_bytes().endswith(b"\n")
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_verify_ignores_repository_selecting_git_env(monkeypatch, tmp_path, capsys):
+    _home, _state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    other = tmp_path / "other"
+    _git_repo(other)
+    (other / "other.txt").write_text("another repository\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(other), "add", "other.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(other),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "other",
+        ],
+        check=True,
+    )
+    other_head = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    repo_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert other_head != repo_head
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_env"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    stored, _signature = evidence.read_receipt(Path(summary["receipt"]))
+    assert evidence.describe(stored)["commit"] == repo_head
+    assert evidence.describe(stored)["commit"] != other_head
+
+
 def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
     from worktree_gate import preverify
 

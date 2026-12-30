@@ -73,10 +73,14 @@ hermes gate harvest-check <task> [--board <slug>] [--repo <root>]
 without an interactive `/dev/tty`. It verifies a `review-run` receipt (signed
 `verification_signal == "review-run"`, matching board/task, exit code `0`, no
 `HEAD_DRIFT`, every current manifest preset listed in `checks`, and
-`resolvedDependencies.manifest` equal to the current manifest digest), prompts
-with the checks and manifest digest plus a one-time nonce over `/dev/tty`, and
-atomically writes the attestation record to
-`<state_dir>/attestations/<board>/<task>.json`.
+`resolvedDependencies.manifest` equal to the current manifest digest — the
+SHA-256 of the exact host `orchestration.json` bytes, or a domain-separated
+digest over those bytes plus the exact overlay blob bytes when
+`allow_repo_overlay` merged one), prompts with the checks and manifest digest
+plus a one-time nonce over `/dev/tty`, and atomically writes the attestation
+record to `<state_dir>/attestations/<board>/<task>.json`. `verify` refuses to
+sign (`MANIFEST_DRIFT`) if the host manifest or overlay blob changes while the
+preset runs; `review-run` and `approve-merge` compare against the same digest.
 
 `harvest-check` answers one read-only question: is the commit named by that
 attestation an ancestor of the board's configured target ref (`manifest.base_ref`)?

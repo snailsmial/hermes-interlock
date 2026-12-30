@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ContractError
-from .git_output import decode_output
+from .git_output import decode_output, run_git
 
 ATTESTATION_DIRNAME = "attestations"
 LOG_NAME = "harvest.log"
@@ -101,7 +101,7 @@ def write_attestation(state_dir: Path, board: str, task: str, record: Mapping[st
 
 
 def _git(repo_root: Path, *args: str, code: str = "REF_UNRESOLVED") -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, check=False)
+    proc = run_git(["-C", str(repo_root), *args])
     return decode_output(proc, code=code)
 
 
