@@ -143,3 +143,11 @@ def test_windows_shell_selection_prefers_git_rejects_wsl_and_ignores_cwd(
     with pytest.raises(errors.ContractError) as current_directory:
         backend.resolve_shell({"PATH": ".", SHELL_ENV: "sh.exe"})
     assert current_directory.value.code == "POSIX_SHELL_MISSING"
+
+    bash_exe = _executable_shell(tmp_path / "bashbin" / "bash.exe")
+    assert backend.resolve_shell({"PATH": str(bash_exe.parent), SHELL_ENV: "bash"}) == str(bash_exe)
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(errors.ContractError) as relative_root:
+        backend.resolve_shell({"PATH": "", "ProgramFiles": "gitroot"})
+    assert relative_root.value.code == "POSIX_SHELL_MISSING"

@@ -158,14 +158,19 @@ def _windows_bare_shell_name(configured: str) -> bool:
 
 
 def _windows_path_candidates(name: str, path_value: str) -> list[Path]:
+    names = [name]
+    # platform: native Windows resolves bare names through PATHEXT; only .exe is a POSIX shell
+    if not name.lower().endswith(".exe"):
+        names.append(f"{name}.exe")
     candidates: list[Path] = []
     for raw in path_value.split(os.pathsep):
         entry = raw.strip().strip('"')
-        if not entry or not os.path.isabs(entry):
+        if not entry or not Path(entry).is_absolute():
             continue
-        candidate = Path(entry) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            candidates.append(candidate)
+        for candidate_name in names:
+            candidate = Path(entry) / candidate_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                candidates.append(candidate)
     return candidates
 
 
@@ -573,6 +578,8 @@ class WindowsPlatform:
             if not root:
                 continue
             base = Path(str(root).strip().strip('"'))
+            if not base.is_absolute():
+                continue
             for relative in _WINDOWS_GIT_SHELLS:
                 candidate = base.joinpath(*relative)
                 if candidate.is_file() and _windows_shell_allowed(candidate):

@@ -337,6 +337,25 @@ def test_windows_shell_path_search_ignores_relative_entries_and_the_current_dire
     assert relative.value.code == "POSIX_SHELL_MISSING"
 
 
+def test_windows_shell_bare_configured_name_resolves_the_exe_extension(tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    bash = _executable_shell(tmp_path / "gitbin" / "bash.exe")
+    sh = _executable_shell(tmp_path / "shbin" / "sh.exe")
+    assert backend.resolve_shell({"PATH": str(bash.parent), "HERMES_GATE_SHELL": "bash"}) == str(bash)
+    assert backend.resolve_shell({"PATH": str(sh.parent), "HERMES_GATE_SHELL": "sh"}) == str(sh)
+
+
+def test_windows_shell_ignores_relative_git_install_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    _executable_shell(tmp_path / "Git" / "bin" / "bash.exe")
+    _executable_shell(tmp_path / "gitroot" / "Git" / "bin" / "bash.exe")
+    monkeypatch.chdir(tmp_path)
+    for root in (".", "gitroot"):
+        with pytest.raises(ContractError) as exc:
+            backend.resolve_shell({"PATH": "", "ProgramFiles": root})
+        assert exc.value.code == "POSIX_SHELL_MISSING"
+
+
 def test_a_shell_that_cannot_start_is_a_named_contract_error_on_every_os(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

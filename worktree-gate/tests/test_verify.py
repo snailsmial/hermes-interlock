@@ -605,9 +605,9 @@ def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
 
 def test_verify_writes_no_receipt_when_the_shell_cannot_start(monkeypatch, tmp_path, capsys):
     _, state, _, _ = _setup_cli(monkeypatch, tmp_path)
-    broken = tmp_path / "broken-sh"
+    broken = tmp_path / "broken.exe"
     broken.write_text("", encoding="utf-8")
-    monkeypatch.setattr(_platform.PosixPlatform, "resolve_shell", lambda self, env=None: str(broken))
+    monkeypatch.setattr(type(_platform.current()), "resolve_shell", lambda self, env=None: str(broken))
     rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
     captured = capsys.readouterr()
     assert rc == 2
