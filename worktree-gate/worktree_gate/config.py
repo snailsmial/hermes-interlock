@@ -49,7 +49,7 @@ def load_shared(path: Path | None = None) -> dict[str, Any]:
         raise ContractError("CONFIG_INVALID", f"{candidate}: {exc}") from exc
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         raise ContractError("CONFIG_INVALID", f"{candidate}: invalid YAML: {exc}") from exc
     if data is None:
         return {}
@@ -140,8 +140,17 @@ def resolve_state_dir(
 
 def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None) -> Settings:
     source = os.environ if env is None else env
-    shared = load_shared(shared_config_path(root))
+    path = shared_config_path(root)
+    shared = load_shared(path)
+    try:
+        return _build_settings(source, shared, root)
+    except ContractError as exc:
+        if exc.code == "CONFIG_INVALID" and str(path) not in exc.detail:
+            raise ContractError("CONFIG_INVALID", f"{path}: {exc.detail}") from exc
+        raise
 
+
+def _build_settings(source: Mapping[str, str], shared: Mapping[str, Any], root: Path | None) -> Settings:
     def pick(key: str, default: Any) -> Any:
         return shared.get(key, default)
 

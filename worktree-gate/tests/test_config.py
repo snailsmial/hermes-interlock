@@ -70,6 +70,7 @@ def test_allow_repo_overlay_true_values_enable_overlays(tmp_path, value):
         "extra_safe_env: PATH\n",
         "extra_safe_env: [PATH, 1]\n",
         "state_dir: 123\n",
+        "state_dir: 2026-13-45\n",
         "evidence_key_file: []\n",
         "enforce: maybe\n",
         "just-a-list\n",
@@ -79,6 +80,14 @@ def test_bad_config_yaml_and_types_raise_config_invalid(tmp_path, text):
     with pytest.raises(ContractError) as exc:
         _settings(tmp_path, text)
     assert exc.value.code == "CONFIG_INVALID"
+
+
+def test_config_invalid_error_names_the_shared_file_without_blaming_role_guard(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        _settings(tmp_path, "allow_repo_overlay: maybe\n")
+    text = str(exc.value)
+    assert "worktree-gate.yaml" in text
+    assert "role-guard.yaml" not in text
 
 
 def test_cli_keygen_refuses_to_overwrite_even_when_force_is_passed(tmp_path, monkeypatch, capsys):

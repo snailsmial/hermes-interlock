@@ -914,7 +914,9 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             f"nonce: {nonce}\n"
         )
         typed = tty.read_line(float(settings.tty_approval_timeout_seconds))
-        if not hmac.compare_digest(typed.encode("utf-8"), nonce.encode("utf-8")):
+        # Windows getwch() can hand back lone surrogates for non-BMP input: encode
+        # with surrogatepass so a mismatch is ATTESTATION_FAILED, never a traceback.
+        if not hmac.compare_digest(typed.encode("utf-8", errors="surrogatepass"), nonce.encode("utf-8")):
             raise ContractError("ATTESTATION_FAILED", f"{board}/{task} at {head}: nonce not matched, nothing approved")
         attestation = {
             "attestation": "approve-merge",
@@ -1139,10 +1141,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    """Run one subcommand; a handler's ``ContractError`` becomes exit 2 on the host CLI path too."""
     handler = getattr(args, "handler", None)
     if handler is None:  # pragma: no cover - argparse always sets it
         raise ContractError("USAGE", "no subcommand handler")
-    return int(handler(args) or 0)
+    try:
+        return int(handler(args) or 0)
+    except ContractError as exc:
+        print(f"hermes-gate: {exc}", file=sys.stderr)
+        return 2
 
 
 def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -1358,14 +1365,22 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "Print the review decision for one task at one commit plus the receipt paths it used. Every "
             "required preset needs a v2 receipt for that commit with exit code 0; a refused receipt that "
             "names this board and task blocks the decision. Required presets default to the board manifest's "
-            "presets and can be narrowed with --require."
+            "presets and can be narrowed with --require; skip_names declared by the selected presets are "
+            "then applied transitively (including to names passed with --require). A preset with fail_fast "
+            "(default true) stops the inspection after the first preset with a failing receipt; set "
+            "fail_fast: false on that preset to keep reporting later ones."
         ),
     )
     review_run.add_argument("--board")
     review_run.add_argument("--task")
     review_run.add_argument("--head", help="commit to review (default: HEAD of --repo)")
     review_run.add_argument("--repo", help="repo or worktree whose HEAD is reviewed")
-    review_run.add_argument("--require", action="append", default=[], help="preset that must pass (repeatable)")
+    review_run.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        help="preset that must pass (repeatable; still subject to skip_names of the other selected presets)",
+    )
     review_run.add_argument("--evidence-dir", action="append", default=[], help="extra evidence dir (repeatable)")
     review_run.add_argument("--allow-v1-receipt", action="store_true", help="accept pre-v2 receipts (HMAC only)")
     review_run.add_argument("--json", action="store_true", help="machine-readable decision")
@@ -1390,11 +1405,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    try:
-        return dispatch(args)
-    except ContractError as exc:
-        print(f"hermes-gate: {exc}", file=sys.stderr)
-        return 2
+    return dispatch(args)
 
 
 def command_entry(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - CLI shim

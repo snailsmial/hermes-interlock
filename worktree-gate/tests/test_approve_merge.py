@@ -451,7 +451,11 @@ def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeyp
     assert stored["resolvedDependencies"]["tree"] == first_tree
 
 
-def test_approve_merge_refuses_a_non_ascii_nonce_without_a_traceback(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "answer",
+    ["nonce-é", pytest.param("\ud83d\ude00", id="lone-surrogates-from-windows-getwch")],
+)
+def test_approve_merge_refuses_a_non_ascii_nonce_without_a_traceback(tmp_path, monkeypatch, capsys, answer):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
     board_path = _board(home, repo)
@@ -464,7 +468,7 @@ def test_approve_merge_refuses_a_non_ascii_nonce_without_a_traceback(tmp_path, m
         key,
     )
     _env(monkeypatch, home, state)
-    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty(answer="nonce-é"))
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty(answer=answer))
 
     assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
     err = capsys.readouterr().err

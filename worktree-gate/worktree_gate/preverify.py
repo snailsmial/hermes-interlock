@@ -487,7 +487,17 @@ def _resolve_enforce(ctx: Any) -> bool:
             value = None
         if value is not None:
             return config.truthy(value)
-    return config.load_settings().enforce
+    try:
+        return config.load_settings().enforce
+    except ContractError as exc:
+        # Never let a broken shared config unload the plugin: fail closed on the
+        # hook switch and say so, rather than silently dropping enforcement.
+        LOGGER.warning(
+            "worktree-gate: shared config unreadable (%s); keeping pre_verify registered "
+            "and treating enforce as true until it is fixed",
+            exc,
+        )
+        return True
 
 
 def _environ() -> Mapping[str, str]:

@@ -142,10 +142,13 @@ never redirect the target ref.
 
 `worktree-gate.yaml` is parsed strictly: invalid YAML, a non-mapping document,
 wrong types and unrecognised booleans are `CONFIG_INVALID` (exit 2, no
-traceback). Booleans accept YAML booleans, `1`/`0`, or the strings
+traceback), and the error names the file. Booleans accept YAML booleans, `1`/`0`, or the strings
 `true/false/yes/no/on/off`; `"false"` disables `allow_repo_overlay`, it does not
 enable it. Integer timeouts must be non-negative integers, and `extra_safe_env`
-must be a list of names.
+must be a list of names. A broken shared config never unloads the plugin: the
+`gate` command stays available to report `CONFIG_INVALID`, and the `pre_verify`
+hook stays registered with `enforce` treated as `true` (logged) unless the host
+plugin config sets `enforce` explicitly.
 
 Preset run keys:
 

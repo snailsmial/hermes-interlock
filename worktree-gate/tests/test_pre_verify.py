@@ -39,6 +39,7 @@ class FakeCtx:
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = dict(config or {})
         self.hooks: list[tuple[str, Any]] = []
+        self.commands: list[tuple[str, Any, Any]] = []
 
     def get_config(self, key: str, default: Any = None) -> Any:
         return self.config.get(key, default)
@@ -46,8 +47,10 @@ class FakeCtx:
     def register_hook(self, name: str, callback: Any) -> None:
         self.hooks.append((name, callback))
 
-    def register_cli_command(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
+    def register_cli_command(
+        self, name: str, _help: str, setup_fn: Any, handler_fn: Any = None, **_kwargs: Any
+    ) -> None:
+        self.commands.append((name, setup_fn, handler_fn))
 
     def hook(self) -> Any:
         assert [name for name, _ in self.hooks] == ["pre_verify"], self.hooks
@@ -493,6 +496,37 @@ def test_package_register_exposes_the_hook_and_the_cli():
     ctx = FakeCtx()
     worktree_gate.register(ctx)
     assert [name for name, _ in ctx.hooks] == ["pre_verify"]
+
+
+@pytest.mark.parametrize("text", ["allow_repo_overlay: maybe\n", "state_dir: [unclosed\n"])
+def test_package_register_survives_bad_shared_config_and_command_reports_config_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], caplog: Any, text: str
+):
+    import argparse
+
+    import worktree_gate
+
+    monkeypatch.setattr(preverify, "_CONFIG", preverify._CONFIG)
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / "worktree-gate.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.delenv("HERMES_GATE_STATE_DIR", raising=False)
+    ctx = FakeCtx()
+    with caplog.at_level("WARNING", logger="worktree_gate.preverify"):
+        worktree_gate.register(ctx)
+    assert [name for name, _ in ctx.hooks] == ["pre_verify"]
+    assert [name for name, _, _ in ctx.commands] == ["gate"]
+    assert preverify._CONFIG.enforce is True
+    assert any("enforce" in record.getMessage() for record in caplog.records)
+    _, setup_fn, handler_fn = ctx.commands[0]
+    parser = argparse.ArgumentParser()
+    setup_fn(parser)
+    args = parser.parse_args(["check", "--board", "demo"])
+    assert handler_fn(args) == 2
+    err = capsys.readouterr().err
+    assert "CONFIG_INVALID" in err
+    assert "Traceback" not in err
 
 
 def test_module_docstring_states_what_it_does_and_does_not():
