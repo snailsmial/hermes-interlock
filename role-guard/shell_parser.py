@@ -35,10 +35,14 @@ _SED = frozenset({"sed", "gsed"})
 _ENV_BUILTINS = frozenset({"export", "unset", "env", "setenv"})
 
 
+_WORD_START_SEPARATORS = frozenset(" \t\n;&|(")
+
+
 def strip_comments(text: str) -> str:
     """Drop ``#`` comments, keeping ``#`` inside quotes and mid-word ``#``."""
     out: list[str] = []
     quote = ""
+    word_start = True
     i = 0
     n = len(text)
     while i < n:
@@ -50,25 +54,35 @@ def strip_comments(text: str) -> str:
             i += 1
             continue
         if ch == "\\":
-            # An unquoted backslash escapes only the next character; it is not a
-            # quoted span, so a comment after it still ends at the newline.
+            if i + 1 < n and text[i + 1] == "\n":
+                # upstream: the shell deletes backslash-newline before tokenizing,
+                # so it neither starts nor ends a word
+                out.append(ch)
+                out.append("\n")
+                i += 2
+                continue
+            # upstream: an unquoted backslash escapes only the next character,
+            # which remains part of the current word
             out.append(ch)
             if i + 1 < n:
                 out.append(text[i + 1])
                 i += 2
             else:
                 i += 1
+            word_start = False
             continue
         if ch in "\"'":
             quote = ch
             out.append(ch)
+            word_start = False
             i += 1
             continue
-        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+        if ch == "#" and word_start:
             while i < n and text[i] != "\n":
                 i += 1
             continue
         out.append(ch)
+        word_start = ch in _WORD_START_SEPARATORS
         i += 1
     return "".join(out)
 

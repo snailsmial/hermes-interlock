@@ -187,6 +187,24 @@ def test_comment_with_trailing_backslash_does_not_hide_env_override(host):
     assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
 
 
+def test_escaped_hash_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("echo \\ #; git push", "echo \\;#; git push", "echo a\\\n#; git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_hash_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = "echo \\ #; export HERMES_KANBAN_DB=x"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
+
+
+def test_escaped_hash_does_not_hide_reviewer_command(host):
+    pol = make_policy(host)
+    command = "echo \\ #; rm -rf src"
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked
+
+
 def test_gated_title(host):
     pol = make_policy(host)
     assert pol.evaluate("kanban_create", {"title": "Harvest: merge cards"}, "orchestrator").code == "TITLE_GATED"

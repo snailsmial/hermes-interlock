@@ -80,6 +80,17 @@ def test_comment_ending_in_backslash_still_ends_at_newline():
     assert strip_comments("echo \\# a").strip() == "echo \\# a"
 
 
+def test_hash_after_escaped_character_is_not_a_comment():
+    """An escaped character is part of a word, so following `#` is ordinary text."""
+    assert strip_comments("echo \\ #; git push") == "echo \\ #; git push"
+    assert strip_comments("echo \\;#; git push") == "echo \\;#; git push"
+    assert strip_comments("echo a\\\n#; git push") == "echo a\\\n#; git push"
+    assert segments("echo \\ #; git push") == ["echo \\ #", "git push"]
+    # `\<newline>` is deleted by the shell, so a `#` that follows a space before
+    # it still starts a comment.
+    assert strip_comments("echo a \\\n# note") == "echo a \\\n"
+
+
 def test_null_sinks_are_not_writes():
     assert redirect_targets("pytest -q >/dev/null 2>/dev/null") == []
 
