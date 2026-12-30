@@ -671,6 +671,21 @@ def test_verify_refuses_edit_hidden_by_index_flags(monkeypatch, tmp_path, capsys
     assert list((state / "receipts").glob("*.json")) == []
 
 
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_verify_refuses_root_file_hidden_from_a_subdirectory_repo(monkeypatch, tmp_path, capsys, flag):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    sub = repo / "sub"
+    sub.mkdir()
+    subprocess.run(["git", "-C", str(repo), "update-index", flag, "main.txt"], check=True)
+    (repo / "main.txt").write_text("edited\n", encoding="utf-8")
+
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t_subflagged", "--repo", str(sub)])
+    assert rc == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "main.txt").read_text(encoding="utf-8") == "edited\n"
+    assert list((state / "receipts").glob("*.json")) == []
+
+
 def test_verify_refuses_when_manifest_changes_during_run(monkeypatch, tmp_path, capsys):
     manifest_file = tmp_path / "hermes" / "kanban" / "boards" / "alpha" / "orchestration.json"
     command = _python_command(

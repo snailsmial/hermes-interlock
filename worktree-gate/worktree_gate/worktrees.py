@@ -178,11 +178,13 @@ def _ahead_count(repo: Path, base: str, rev: str) -> int:
 
 
 def repo_is_dirty(repo: Path, *, ignored: bool = False, timeout: float | None = None) -> bool:
-    """Whether the worktree hides uncommitted work from a default ``git status``.
+    """Whether the worktree has uncommitted work, visible or hidden from a default ``git status``.
 
     Explicit flags override ``status.showUntrackedFiles`` and submodule
     configuration, and hidden index flags (skip-worktree/assume-unchanged) are
-    refused even when ``status`` reports a clean tree.
+    refused even when ``status`` reports a clean tree. ``--repo`` may name a
+    subdirectory, so the index scan uses the ``:/`` pathspec to cover the whole
+    repository.
     """
     args = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
     if ignored:
@@ -193,7 +195,7 @@ def repo_is_dirty(repo: Path, *, ignored: bool = False, timeout: float | None = 
         raise _fail("WORKTREE_INTERRUPTED", f"git status in {repo}", status)
     if status.stdout.strip():
         return True
-    proc = run_git(["-C", str(repo), "ls-files", "-v", "-z"], timeout=timeout)
+    proc = run_git(["-C", str(repo), "ls-files", "-v", "-z", "--", ":/"], timeout=timeout)
     flags = decode_output(proc, code="WORKTREE_INTERRUPTED")
     if flags.returncode != 0:
         raise _fail("WORKTREE_INTERRUPTED", f"git ls-files in {repo}", flags)

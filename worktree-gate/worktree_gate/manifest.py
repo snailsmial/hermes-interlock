@@ -364,7 +364,7 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
     spec = f"{base_ref}:.hermes/presets/{board}.json"
     relative = f".hermes/presets/{board}.json"
     listing = decode_output(
-        run_git(["-C", str(repo_root), "ls-tree", "--name-only", commit, "--", relative]),
+        run_git(["-C", str(repo_root), "ls-tree", "--full-tree", "--name-only", commit, "--", relative]),
         code="MANIFEST_INVALID",
     )
     if listing.returncode != 0:

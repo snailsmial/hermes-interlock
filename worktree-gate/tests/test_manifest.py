@@ -463,6 +463,38 @@ def test_load_overlay_refuses_unresolvable_ref_and_allows_absent_path(tmp_path):
     assert exc.value.code == "REF_UNRESOLVED"
 
 
+def test_load_overlay_reads_root_overlay_when_repo_root_is_a_subdirectory(tmp_path):
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    overlay_path = repo / ".hermes" / "presets" / "demo.json"
+    overlay_path.parent.mkdir(parents=True)
+    overlay_path.write_text(json.dumps({"presets": {"lint": {"command": "true"}}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    overlay = manifest.load_overlay(sub, "refs/heads/main", "demo")
+    assert overlay is not None
+    assert overlay.data["presets"]["lint"]["command"] == "true"
+    assert manifest.load_overlay(sub, "refs/heads/main", "missing") is None
+
+
 def test_empty_overlay_requires_presets(tmp_path):
     with pytest.raises(ContractError) as exc:
         manifest.load_manifest(write(tmp_path, base()), overlay={})
