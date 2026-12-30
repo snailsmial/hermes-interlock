@@ -106,8 +106,8 @@ design below is written against the verified behaviour.
   (<https://www.openpolicyagent.org/docs/latest/management-bundles/>)
 
 Deliberately **not** adopted: OPA/Cedar as a runtime dependency (violates the
-stdlib-only rule and adds a second policy language for one hook); pydantic
-(same reason, and it does not validate defaults unless asked).
+stdlib-only except PyYAML rule and adds a second policy language for one hook);
+pydantic (same reason, and it does not validate defaults unless asked).
 
 ## 4. Decision — M1 design
 

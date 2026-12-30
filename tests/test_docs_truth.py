@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE_HEAD = "01eb5fc242eb41d76585e86b4f99f759c0932a3c"
 HIGH_SEVERITY_ISSUES = (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 47, 50, 54)
 HOME_PATH = re.compile(r"/Users/[A-Za-z0-9._-]+|/home/[a-z][A-Za-z0-9._-]*")
 
@@ -69,11 +68,22 @@ def test_dependency_rule_is_the_same_in_readme_contributing_and_agent_contract()
     assert "PyYAML" in contributing
 
 
+def test_status_describes_what_flow_init_writes() -> None:
+    status = _read("docs/STATUS.md")
+    normalized = " ".join(status.lower().split())
+    assert "writes no shared config" not in normalized
+    assert "hermes flow init" in status
+    assert "role-guard.yaml" in status
+    assert "no symlink" in normalized
+    assert "never enables" in normalized
+
+
 def test_status_and_state_describe_the_current_dev_head() -> None:
     status = _read("docs/STATUS.md")
     state = _read(".planning/STATE.md")
-    assert "01eb5fc" in status
-    assert BASE_HEAD in state
+    match = re.search(r"^state_head:\s*([0-9a-f]{40})\s*$", state, re.MULTILINE)
+    assert match is not None
+    assert match.group(1)[:12] in status
     assert "three bundled skills" in status.lower()
     assert "two bundled skills" not in status.lower()
     assert re.search(r"windows[^\n]{0,220}green", status, re.IGNORECASE)
