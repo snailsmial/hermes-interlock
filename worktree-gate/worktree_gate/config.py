@@ -13,8 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import ContractError
+
 SHARED_CONFIG_NAME = "worktree-gate.yaml"
 STATE_DIR_NAME = "worktree-gate"
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
 
 
 def hermes_root(home: str | None = None) -> Path:
@@ -40,10 +44,52 @@ def load_shared(path: Path | None = None) -> dict[str, Any]:
     except ImportError:  # pragma: no cover - yaml ships with Hermes
         return {}
     try:
-        data = yaml.safe_load(candidate.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ContractError("CONFIG_INVALID", f"{candidate}: {exc}") from exc
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ContractError("CONFIG_INVALID", f"{candidate}: invalid YAML: {exc}") from exc
+    if data is None:
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ContractError("CONFIG_INVALID", f"{candidate}: expected a YAML mapping")
+    return data
+
+
+def _config_bool(value: Any, key: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _BOOL_TRUE:
+            return True
+        if lowered in _BOOL_FALSE:
+            return False
+    raise ContractError("CONFIG_INVALID", f"{key} must be a boolean, got {value!r}")
+
+
+def _config_int(value: Any, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractError("CONFIG_INVALID", f"{key} must be an integer, got {value!r}")
+    if value < 0:
+        raise ContractError("CONFIG_INVALID", f"{key} must be non-negative, got {value!r}")
+    return value
+
+
+def _config_str(value: Any, key: str) -> str:
+    if not isinstance(value, str):
+        raise ContractError("CONFIG_INVALID", f"{key} must be a string, got {value!r}")
+    return value
+
+
+def _config_str_list(value: Any, key: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) and item for item in value):
+        raise ContractError("CONFIG_INVALID", f"{key} must be a list of environment variable names")
+    return tuple(value)
 
 
 @dataclass(frozen=True)
@@ -84,9 +130,11 @@ def resolve_state_dir(
     configured = (source.get("HERMES_GATE_STATE_DIR") or "").strip()
     if configured:
         return Path(configured).expanduser()
-    from_shared = str((shared or {}).get("state_dir") or "").strip()
-    if from_shared:
-        return Path(from_shared).expanduser()
+    values = shared or {}
+    if "state_dir" in values:
+        from_shared = _config_str(values["state_dir"], "state_dir").strip()
+        if from_shared:
+            return Path(from_shared).expanduser()
     return (root or hermes_root()) / STATE_DIR_NAME
 
 
@@ -97,25 +145,28 @@ def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None
     def pick(key: str, default: Any) -> Any:
         return shared.get(key, default)
 
+    shared_key_file = _config_str(pick("evidence_key_file", ""), "evidence_key_file")
     return Settings(
         state_dir=resolve_state_dir(source, shared, root),
-        lock_timeout_seconds=int(pick("lock_timeout_seconds", 600)),
-        cmd_timeout_seconds=int(pick("cmd_timeout_seconds", 900)),
-        allow_repo_overlay=bool(pick("allow_repo_overlay", False)),
+        lock_timeout_seconds=_config_int(pick("lock_timeout_seconds", 600), "lock_timeout_seconds"),
+        cmd_timeout_seconds=_config_int(pick("cmd_timeout_seconds", 900), "cmd_timeout_seconds"),
+        allow_repo_overlay=_config_bool(pick("allow_repo_overlay", False), "allow_repo_overlay"),
         evidence_key_file=str(
             source.get("HERMES_GATE_EVIDENCE_KEY_FILE")
             or source.get("HERMES_REVIEW_EVIDENCE_KEY_FILE")  # deprecated alias
-            or pick("evidence_key_file", "")
+            or shared_key_file
             or ""
         ),
-        tty_approval_timeout_seconds=int(pick("tty_approval_timeout_seconds", 120)),
-        extra_safe_env=tuple(pick("extra_safe_env", ()) or ()),
-        enforce=truthy(pick("enforce", False)),
+        tty_approval_timeout_seconds=_config_int(
+            pick("tty_approval_timeout_seconds", 120), "tty_approval_timeout_seconds"
+        ),
+        extra_safe_env=_config_str_list(pick("extra_safe_env", ()), "extra_safe_env"),
+        enforce=_config_bool(pick("enforce", False), "enforce"),
     )
 
 
 def truthy(value: Any) -> bool:
     """``true``/``1``/``yes``/``on`` in a shared YAML, not ``bool("false")``."""
     if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
+        return value.strip().lower() in _BOOL_TRUE
     return bool(value)

@@ -339,12 +339,16 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
     commit = _git_head(repo)
     if not commit:
         raise _Unavailable(f"{repo}: cannot read HEAD")
+    try:
+        required = manifest.effective_required(loaded.presets)
+    except ContractError as exc:
+        raise _Unavailable(f"{board_path / MANIFEST_NAME}: {exc}") from exc
     return Context(
         board=board,
         task=task,
         repo=repo,
         commit=commit,
-        required=tuple(sorted(loaded.presets)),
+        required=required,
         root=root,
         state_dir=settings.state_dir,
         dirty=_git_dirty(repo),

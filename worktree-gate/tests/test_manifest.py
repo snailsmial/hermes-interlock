@@ -403,3 +403,68 @@ def test_whitespace_only_command_and_branch_prefix_rejected(tmp_path, patch):
     with pytest.raises(ContractError) as exc:
         manifest.load_manifest(write(tmp_path, base(**patch)))
     assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", r"sub\..\..\outside", "sub/../../outside"],
+)
+def test_windows_style_and_drive_workdir_rejected(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"unit": {"command": "x", "workdir": bad}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", r"sub\..\..\outside", "sub/../../outside"],
+)
+def test_windows_style_and_drive_worktree_dir_rejected(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, worktree_dir=bad)
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize("bad", [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", "../escape"])
+def test_both_schemas_reject_windows_and_drive_escapes(bad):
+    import re
+
+    host = manifest.load_schema("orchestration")
+    overlay = manifest.load_schema("overlay")
+    assert re.fullmatch(host["$defs"]["preset"]["properties"]["workdir"]["pattern"], bad) is None
+    assert re.fullmatch(overlay["$defs"]["preset"]["properties"]["workdir"]["pattern"], bad) is None
+    assert re.fullmatch(host["properties"]["worktree_dir"]["pattern"], bad) is None
+
+
+def test_both_schemas_accept_relative_paths_with_either_separator():
+    import re
+
+    host = manifest.load_schema("orchestration")
+    overlay = manifest.load_schema("overlay")
+    for good in ("sub/dir", r"sub\dir", "."):
+        assert re.fullmatch(host["$defs"]["preset"]["properties"]["workdir"]["pattern"], good) is not None
+        assert re.fullmatch(overlay["$defs"]["preset"]["properties"]["workdir"]["pattern"], good) is not None
+        assert re.fullmatch(host["properties"]["worktree_dir"]["pattern"], good) is not None
+
+
+def test_effective_required_applies_skip_names(tmp_path):
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b"]},
+            "b": {"command": "y"},
+            "c": {"command": "z"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets) == ("a", "c")
+
+
+def test_effective_required_does_not_apply_skip_names_of_unselected_presets(tmp_path):
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b"]},
+            "b": {"command": "y"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets, ("b",)) == ("b",)

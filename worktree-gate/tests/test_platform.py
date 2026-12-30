@@ -513,3 +513,47 @@ def test_windows_staged_mode_failure_is_a_contract_error(monkeypatch: pytest.Mon
         cli._stage_manifest(path, {"schema_version": 2})
     assert exc.value.code == "MANIFEST_WRITE_FAILED"
     assert list(tmp_path.glob(".orchestration.json.*.tmp")) == []
+
+
+def test_windows_process_is_created_suspended_and_assigned_before_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HERMES_GATE_SHELL", sys.executable)
+    backend = _platform.WindowsPlatform()
+    job = _FakeJob()
+    monkeypatch.setattr(_platform, "_create_windows_job", lambda: job)
+    events: list[str] = []
+    seen: dict[str, Any] = {}
+
+    real_popen = subprocess.Popen
+
+    def fake_popen(argv, **kwargs):
+        events.append("popen")
+        seen["creationflags"] = kwargs.pop("creationflags", 0)
+        proc = real_popen(argv, **kwargs)
+        original_assign = job.assign
+
+        def assign(assigned):
+            events.append("assign")
+            original_assign(assigned)
+
+        job.assign = assign  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(_platform.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(_platform, "_resume_windows_process", lambda proc: events.append("resume"))
+
+    exit_code, timed_out = backend.supervise(
+        "import sys; sys.stdout.write('ok'); raise SystemExit(0)",
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", "")},
+        out_path=tmp_path / "stdout.log",
+        err_path=tmp_path / "stderr.log",
+        timeout=5,
+        grace_seconds=0.5,
+        max_capture_bytes=4096,
+    )
+    assert (exit_code, timed_out) == (0, False)
+    assert seen["creationflags"] & 0x00000004, "the Windows child must be created suspended"
+    assert events == ["popen", "assign", "resume"]
+    assert (tmp_path / "stdout.log").read_bytes() == b"ok"

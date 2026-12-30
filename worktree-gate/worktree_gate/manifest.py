@@ -52,7 +52,7 @@ import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .errors import ContractError
@@ -60,7 +60,7 @@ from .errors import ContractError
 PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 BOARD_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
-RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+\Z")
+RELATIVE_PATH = re.compile(r"^(?![A-Za-z]:)(?![\\/])(?!(?:.*[\\/])?\.\.(?:[\\/]|$)).+\Z")
 SUPPORTED_VERSIONS = (1, 2)
 
 # Host-only keys: an overlay that can set these could escalate privileges
@@ -188,6 +188,32 @@ def _unknown_keys(mapping: Mapping[str, Any], allowed: frozenset[str], where: st
     raise ContractError("MANIFEST_UNKNOWN_KEY", f"{named} in {where}")
 
 
+def _relative_path_ok(value: Any) -> bool:
+    """A path relative to the repository on every OS: no drive, root or ``..``."""
+    if not isinstance(value, str) or not RELATIVE_PATH.match(value):
+        return False
+    for path_type in (PurePosixPath, PureWindowsPath):
+        path = path_type(value)
+        if path.drive or path.root or path.anchor or ".." in path.parts:
+            return False
+    return True
+
+
+def effective_required(presets: Mapping[str, Preset], required: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Resolve the presets a run requires, applying ``skip_names`` until stable."""
+    selected = set(presets if required is None else required)
+    unknown = sorted(name for name in selected if name not in presets)
+    _require(not unknown, "PRESET_UNKNOWN", ", ".join(unknown))
+    while True:
+        skipped = {name for preset_name in selected for name in presets[preset_name].skip_names}
+        remaining = selected - skipped
+        if remaining == selected:
+            break
+        selected = remaining
+    _require(bool(selected), "MANIFEST_INVALID", "skip_names removes every required preset")
+    return tuple(sorted(selected))
+
+
 def preset_identity(name: str, task_id: str) -> str:
     """``<preset>:<task id>`` — the key a preset run is logged, locked and receipted under."""
     _require(isinstance(name, str) and bool(PRESET_NAME.match(name)), "MANIFEST_INVALID", f"preset name {name!r}")
@@ -214,7 +240,7 @@ def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
         _require(isinstance(workdir, str), "MANIFEST_INVALID", f"preset {name!r} workdir")
         if workdir != "":
             _require(
-                bool(RELATIVE_PATH.match(workdir)),
+                _relative_path_ok(workdir),
                 "MANIFEST_INVALID",
                 f"preset {name!r} workdir must be relative without '..'",
             )
@@ -381,7 +407,7 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
 
     worktree_dir = raw["worktree_dir"] if "worktree_dir" in raw else ".worktrees"
     _require(
-        isinstance(worktree_dir, str) and bool(RELATIVE_PATH.match(worktree_dir)),
+        _relative_path_ok(worktree_dir),
         "MANIFEST_INVALID",
         "worktree_dir",
     )

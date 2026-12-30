@@ -663,3 +663,94 @@ def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
     )
     command = preverify._verify_command(ctx, "unit")
     assert shlex.quote(str(repo)) in command
+
+
+def test_overlay_workdir_symlink_outside_repository_is_refused(tmp_path):
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    try:
+        (repo / "link").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create directory symlink on this host: {exc}")
+    with pytest.raises(ContractError) as exc:
+        verify.run_preset(
+            _preset(workdir="link"),
+            board="alpha",
+            task="t1",
+            repo_root=repo,
+            state_dir=tmp_path / "state",
+            grace_seconds=0.2,
+        )
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_max_attempts_retries_until_success(tmp_path):
+    counter = tmp_path / "attempts"
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); "
+        "sys.exit(0 if n >= 3 else 1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(counter))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.exit_code == 0
+    assert counter.read_text() == "3"
+
+
+def test_max_attempts_stops_after_the_declared_limit(tmp_path):
+    counter = tmp_path / "attempts"
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); sys.exit(1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(counter))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.exit_code == 1
+    assert counter.read_text() == "3"
+
+
+def test_background_child_with_redirected_output_does_not_survive_verify(tmp_path):
+    state = tmp_path / "state"
+    pidfile = tmp_path / "background.pid"
+    background = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "pathlib.Path(sys.argv[1]).write_text(str(p.pid))"
+    )
+    command = " ".join([_python_command(background), shlex.quote(str(pidfile))])
+    pid = None
+    try:
+        result = verify.run_preset(
+            _preset(command=command),
+            board="alpha",
+            task="t1",
+            repo_root=tmp_path,
+            state_dir=state,
+            grace_seconds=0.2,
+        )
+        assert result.exit_code == 0
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        assert _pids_gone(pid, timeout=3.0), "a background child in the preset's process group survived"
+    finally:
+        if pid is not None and _platform.process_alive(pid):
+            try:
+                os.kill(pid, _hard_kill_signal())
+            except OSError:
+                pass

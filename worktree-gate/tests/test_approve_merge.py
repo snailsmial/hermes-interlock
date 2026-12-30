@@ -449,3 +449,25 @@ def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeyp
     stored, _ = evidence.read_receipt(Path(decision["review_receipt"]))
     assert stored["resolvedDependencies"]["commit"] == first_head
     assert stored["resolvedDependencies"]["tree"] == first_tree
+
+
+def test_approve_merge_refuses_a_non_ascii_nonce_without_a_traceback(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    board_path = _board(home, repo)
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
+    _env(monkeypatch, home, state)
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty(answer="nonce-é"))
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "ATTESTATION_FAILED" in err
+    assert "Traceback" not in err
+    assert not (state / "attestations" / "demo" / "t1.json").exists()

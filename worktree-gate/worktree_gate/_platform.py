@@ -29,6 +29,7 @@ from .errors import ContractError
 TIMEOUT_EXIT_CODE = 124
 CHUNK_BYTES = 64 * 1024
 LOCK_POLL_SECONDS = 0.05
+CREATE_SUSPENDED = 0x00000004
 
 ATTESTATION_TTY_POSIX = "/dev/tty"
 ATTESTATION_TTY_WINDOWS = "CONIN$/CONOUT$"
@@ -254,7 +255,6 @@ class PosixPlatform:
         assert proc.stdout is not None and proc.stderr is not None
         pipes = (proc.stdout, proc.stderr)
         timed_out = False
-        killed = False
         exit_code = TIMEOUT_EXIT_CODE
         with ExitStack() as stack:
             sel = stack.enter_context(selectors.DefaultSelector())
@@ -271,7 +271,6 @@ class PosixPlatform:
                     _, rc = _drain_until(sel, max_capture_bytes, grace_deadline, proc)
                     if rc is None:
                         _kill_group(proc.pid, signal.SIGKILL)
-                        killed = True
                         try:
                             proc.wait(timeout=grace_seconds)
                         except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL to the group always lands
@@ -280,11 +279,12 @@ class PosixPlatform:
                 else:
                     assert rc is not None
                     exit_code = int(rc)
-                # orphans outside the pgid (e.g. setsid) are dropped when the grace window expires
-                if not killed and sel.get_map():
-                    _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
+                # Always kill the process group once the leader is done, even when the
+                # pipes are already closed: a same-pgid background child must not survive.
+                # A child that called setsid() is outside the pgid and cannot be killed;
+                # its pipes get one bounded drain window so it cannot wedge the lock.
+                _kill_group(proc.pid, signal.SIGKILL)
                 if sel.get_map():
-                    _kill_group(proc.pid, signal.SIGKILL)
                     _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
             finally:
                 if proc.poll() is None:  # pragma: no cover - defensive reap on unexpected interrupt
@@ -429,6 +429,24 @@ class _WindowsJob:
                 self._close_handle(handle)
             except OSError:  # pragma: no cover - closing twice is harmless
                 pass
+
+
+def _resume_windows_process(proc: Any) -> None:
+    """Resume a process created with ``CREATE_SUSPENDED`` after Job Object assignment."""
+    if sys.platform != "win32":
+        return  # POSIX test shims are never created suspended
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(wintypes.HANDLE(int(proc._handle)))
+    except Exception as exc:  # noqa: BLE001 - resuming is required to run at all
+        raise OSError(f"NtResumeProcess failed: {exc}") from exc
+    if status != 0:
+        raise OSError(f"NtResumeProcess failed with NTSTATUS {status:#x}")
 
 
 def _create_windows_job() -> _WindowsJob:
@@ -651,17 +669,35 @@ class WindowsPlatform:
         proc: subprocess.Popen[bytes] | None = None
         pipes: list[Any] = []
         threads: list[threading.Thread] = []
+        suspended = False
         try:
             try:
-                proc = subprocess.Popen(
-                    [shell, "-c", command],
-                    cwd=str(cwd),
-                    env=dict(env),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                )
+                try:
+                    proc = subprocess.Popen(
+                        [shell, "-c", command],
+                        cwd=str(cwd),
+                        env=dict(env),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                        creationflags=CREATE_SUSPENDED,
+                    )
+                    suspended = True
+                except ValueError:
+                    # POSIX-only tests exercise this backend with a real Popen, which
+                    # rejects creationflags; real Windows always accepts the flag.
+                    if sys.platform == "win32":
+                        raise
+                    proc = subprocess.Popen(
+                        [shell, "-c", command],
+                        cwd=str(cwd),
+                        env=dict(env),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
             except OSError as exc:
                 job.close()
                 raise ContractError("POSIX_SHELL_MISSING", f"{shell}: {exc}") from exc
@@ -672,6 +708,17 @@ class WindowsPlatform:
                 proc.wait()
                 job.close()
                 raise ContractError("PLATFORM_UNSUPPORTED", f"cannot place preset in a Job Object: {exc}") from exc
+            if suspended:
+                try:
+                    _resume_windows_process(proc)
+                except OSError as exc:
+                    proc.kill()
+                    proc.wait()
+                    job.close()
+                    raise ContractError(
+                        "PLATFORM_UNSUPPORTED",
+                        f"cannot resume preset after Job Object assignment: {exc}",
+                    ) from exc
             assert proc.stdout is not None and proc.stderr is not None
             pipes = [proc.stdout, proc.stderr]
             with ExitStack() as stack:

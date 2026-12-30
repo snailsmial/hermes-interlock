@@ -29,9 +29,9 @@
           "minLength": 1
         },
         "workdir": {
-          "description": "Relative subdirectory the command runs in.",
+          "description": "Relative subdirectory the command runs in (POSIX or Windows separators; no drive, root or '..'; symlinks leaving the repository are refused at run time).",
           "type": "string",
-          "pattern": "^(?:|(?!/)(?!(.*/)?\\.\\.(/|$)).+)$"
+          "pattern": "^(?:|(?![A-Za-z]:)(?![\\\\/])(?!(?:.*[\\\\/])?\\.\\.(?:[\\\\/]|$)).+)$"
         },
         "timeout_seconds": {
           "description": "0 means the host default; positive timeouts must be 10-7200.",
