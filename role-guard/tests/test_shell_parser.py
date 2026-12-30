@@ -137,8 +137,8 @@ def test_sed_in_place_is_a_write():
 
 def test_cp_counts_destination_only():
     assert write_targets("cp /x/scripts/orchestration_control.py /tmp/x") == ["/tmp/x"]
-    assert copy_destination(argv("cp -t /tmp/dst a b")) == ["/tmp/dst"]
-    assert copy_destination(argv("cp --target-directory=/tmp/dst a")) == ["/tmp/dst"]
+    assert copy_destination(argv("cp -t /tmp/dst a b")) == ["/tmp/dst/a", "/tmp/dst/b"]
+    assert copy_destination(argv("cp --target-directory=/tmp/dst a")) == ["/tmp/dst/a"]
 
 
 def test_env_mutations():
@@ -220,3 +220,27 @@ def test_find_and_sed_mutation_detection():
     assert sed_script_writes(argv("sed '1e id' file")) is True
     assert sed_script_writes(argv("sed -n 's/a/b/w out' file")) is True
     assert sed_script_writes(argv("sed -n 's/a/b/e' file")) is True
+    assert sed_script_writes(argv("sed '/x/Iw out' file")) is True
+    assert sed_script_writes(argv("sed '/x/Mw out' file")) is True
+
+
+def test_arithmetic_shift_is_not_a_heredoc():
+    assert segments("echo $((1<<2))\ngit push") == ["echo $((1<<2))", "git push"]
+    assert segments("((1<<2))\ngit push") == ["((1<<2))", "git push"]
+    assert segments("echo $((1<<2))\necho x > RG") == ["echo $((1<<2))", "echo x > RG"]
+    assert segments("cat <<EOF\nx\ngit push") == ["cat <<EOF", "x", "git push"]
+
+
+def test_shell_heredoc_body_is_parsed_as_commands():
+    assert segments("bash <<'EOF'\ngit push\nEOF") == ["bash <<'EOF'", "git push"]
+    assert write_targets("sh <<'EOF'\ncp x RG\nEOF") == ["RG"]
+    assert segments("cat <<'EOF'\ngit push\nEOF") == ["cat <<'EOF'"]
+
+
+def test_sed_in_place_option_order_and_copy_destinations():
+    assert sed_inplace(argv("sed -e s/a/b/ -i f")) is True
+    assert sed_inplace(argv("sed s/a/b/ -i f")) is True
+    assert sed_inplace(argv("sed -n 1,5p f")) is False
+    assert write_targets("sed -e s/a/b/ -i RG") == ["RG"]
+    assert copy_destination(argv("cp --target-directory=/tmp/dst x/RG")) == ["/tmp/dst/RG"]
+    assert copy_destination(argv("cp x/RG y /root/")) == ["/root/RG", "/root/y"]

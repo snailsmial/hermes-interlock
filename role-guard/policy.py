@@ -102,24 +102,105 @@ MCP_SHELL_TOOLS = frozenset(
         "exec",
     }
 )
-MCP_READ_WORDS = ("read", "list", "search", "grep", "find", "stat")
-SAFE_READ_BINARIES = frozenset({"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"})
-_PATH_ARG_KEYS = (
-    "path",
-    "file_path",
-    "target",
-    "destination",
-    "dest",
-    "source",
-    "src",
-    "file",
-    "filename",
-    "relative_path",
-    "from",
-    "to",
+MCP_READ_WORDS = (
+    "read",
+    "list",
+    "search",
+    "grep",
+    "find",
+    "stat",
+    "get",
+    "fetch",
+    "show",
+    "describe",
+    "query",
+    "view",
+    "count",
+    "exists",
+    "info",
 )
-_PATH_CONTAINER_KEYS = ("files", "paths", "edits", "operations")
-_PATCH_HEADER = re.compile(r"^[ \t]*\*\*\*[ \t]*(?:Update File|Add File|Delete File|Move to):[ \t]*(.+?)[ \t]*$")
+#: Verbs that make an MCP tool something other than a pure read even when its
+#: name also contains a read word (``reply_to_thread``, ``execute_statement``).
+_MCP_ACTION_WORDS = frozenset(
+    {
+        "execute",
+        "exec",
+        "run",
+        "reply",
+        "post",
+        "send",
+        "set",
+        "put",
+        "add",
+        "push",
+        "comment",
+        "react",
+        "upload",
+        "download",
+        "apply",
+        "start",
+        "stop",
+        "kill",
+        "restart",
+        "submit",
+        "trigger",
+        "invoke",
+        "install",
+        "uninstall",
+        "merge",
+        "close",
+        "lock",
+        "unlock",
+        "mark",
+        "assign",
+        "approve",
+        "reject",
+        "forward",
+        "share",
+        "disable",
+        "enable",
+        "reset",
+        "revoke",
+        "grant",
+    }
+)
+SAFE_READ_BINARIES = frozenset({"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"})
+_PATH_KEY_TOKENS = frozenset(
+    {
+        "path",
+        "paths",
+        "file",
+        "files",
+        "filename",
+        "filenames",
+        "filepath",
+        "filepaths",
+        "dir",
+        "dirs",
+        "directory",
+        "directories",
+        "folder",
+        "folders",
+        "uri",
+        "uris",
+        "url",
+        "urls",
+        "src",
+        "source",
+        "sources",
+        "dest",
+        "destination",
+        "destinations",
+        "target",
+        "targets",
+        "from",
+        "to",
+        "location",
+        "locations",
+    }
+)
+_CONTENT_KEY_TOKENS = frozenset({"content", "contents", "text", "data", "body", "bytes", "base64", "script", "command"})
+_PATCH_HEADER = re.compile(r"^\*\*\*\s*(Update\s+File|Add\s+File|Delete\s+File|Move\s+File|Move\s+to):\s*(.+?)\s*$")
 #: Representative paths probed under a recursive delete target so deleting a
 #: parent of a protected control path (e.g. the whole Hermes root) is caught.
 _CONTROL_DESCENDANT_PROBES = (
@@ -136,6 +217,65 @@ _CONTRACT_PARENT_PROBES = (
     "worktree-gate.yaml",
     "orchestration.json",
 )
+#: Absolute protected locations checked against a recursive delete target: a
+#: candidate is hit when it lies at or below the deleted path.
+_ABSOLUTE_PROBE_SUFFIXES = tuple(
+    dict.fromkeys(
+        (
+            *_CONTROL_DESCENDANT_PROBES,
+            *_CONTRACT_PARENT_PROBES,
+            "kanban/orchestration.json",
+            "bin/orchestration-preflight",
+            "scripts/orchestration_guard.py",
+            "hermes-gate",
+            "orchestration-preflight",
+            "orchestration_control.py",
+        )
+    )
+)
+_NAME_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _name_tokens(name: str) -> list[str]:
+    """Split a tool or argument name on non-alphanumerics and camelCase."""
+    spaced = _NAME_BOUNDARY.sub("_", str(name))
+    return [part.lower() for part in re.split(r"[^A-Za-z0-9]+", spaced) if part]
+
+
+def _is_path_key(key: str) -> bool:
+    tokens = _name_tokens(key)
+    token_set = set(tokens)
+    if not tokens or any(token in _CONTENT_KEY_TOKENS for token in tokens):
+        return False
+    symbolic = token_set & {
+        "name",
+        "symbol",
+        "symbols",
+        "method",
+        "methods",
+        "class",
+        "classes",
+        "function",
+        "functions",
+        "variable",
+        "variables",
+    }
+    filesystem = token_set & {
+        "file",
+        "files",
+        "filename",
+        "filenames",
+        "dir",
+        "dirs",
+        "directory",
+        "directories",
+        "folder",
+        "folders",
+    }
+    if symbolic and not filesystem:
+        # e.g. serena's `name_path` names a symbol, not a filesystem path
+        return False
+    return any(token in _PATH_KEY_TOKENS for token in tokens)
 
 
 def tool_kind(tool_name: str) -> tuple[str, str]:
@@ -150,17 +290,19 @@ def tool_kind(tool_name: str) -> tuple[str, str]:
         return "host", tool_name
     parts = tool_name.split("__", 2)
     suffix = parts[2] if len(parts) == 3 else tool_name
-    low = suffix.lower()
-    if suffix in WRITE_TOOLS or any(word in low for word in MCP_WRITE_WORDS):
-        return "write", suffix
+    tokens = _name_tokens(suffix)
+    token_set = set(tokens)
     if (
         suffix in MCP_SHELL_TOOLS
-        or "shell" in low
-        or "terminal" in low
-        or (low.endswith("_command") and low.split("_", 1)[0] in {"execute", "run"})
+        or bool(token_set & {"shell", "terminal", "bash", "zsh", "cmd"})
+        or ("command" in token_set and bool(token_set & {"execute", "run", "exec"}))
     ):
         return "shell", suffix
-    if suffix in READ_TOOLS or any(word in low for word in MCP_READ_WORDS):
+    if suffix in WRITE_TOOLS or bool(token_set & set(MCP_WRITE_WORDS)):
+        return "write", suffix
+    if token_set & _MCP_ACTION_WORDS:
+        return "write", suffix
+    if suffix in READ_TOOLS or bool(token_set & set(MCP_READ_WORDS)):
         return "read", suffix
     return "mcp", suffix
 
@@ -181,30 +323,39 @@ def _workdir_arg(args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _collect_path_values(value: Any, out: list[str]) -> None:
-    if isinstance(value, str):
-        if value:
-            out.append(value)
-        return
-    if isinstance(value, Mapping):
-        for key in _PATH_ARG_KEYS:
-            if key in value:
-                _collect_path_values(value[key], out)
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        for item in value:
-            if isinstance(item, str):
-                if item:
-                    out.append(item)
-            else:
-                _collect_path_values(item, out)
-
-
 def _path_args(args: Mapping[str, Any]) -> list[str]:
+    """Collect path-like argument values, including nested ones."""
     collected: list[str] = []
-    for key in (*_PATH_ARG_KEYS, *_PATH_CONTAINER_KEYS):
-        if key in args:
-            _collect_path_values(args[key], collected)
+
+    def extract(value: Any) -> None:
+        if isinstance(value, str):
+            if value:
+                collected.append(value)
+        elif isinstance(value, Mapping):
+            for key, item in value.items():
+                if _is_path_key(str(key)):
+                    extract(item)
+                else:
+                    dive(item)
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                extract(item)
+
+    def dive(value: Any) -> None:
+        if isinstance(value, Mapping):
+            visit(value)
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                dive(item)
+
+    def visit(mapping: Mapping[str, Any]) -> None:
+        for key, value in mapping.items():
+            if _is_path_key(str(key)):
+                extract(value)
+            else:
+                dive(value)
+
+    visit(args)
     result: list[str] = []
     for path in collected:
         if path not in result:
@@ -216,8 +367,13 @@ def _patch_paths(text: str) -> list[str]:
     paths: list[str] = []
     for line in text.splitlines():
         match = _PATCH_HEADER.match(line)
-        if match:
-            path = match.group(1).strip()
+        if not match:
+            continue
+        kind = " ".join(match.group(1).split())
+        value = match.group(2).strip()
+        candidates = re.split(r"\s*->\s*", value, maxsplit=1) if kind == "Move File" else [value]
+        for candidate in candidates:
+            path = candidate.strip()
             if path and path not in paths:
                 paths.append(path)
     return paths
@@ -987,6 +1143,16 @@ class Policy:
         text = str(value).strip()
         if not text:
             return ""
+        if text[:7].lower() == "file://":
+            text = text[7:]
+            if text.lower().startswith("localhost/"):
+                text = text[len("localhost") :]
+            if _PATH is ntpath:
+                drive_match = re.match(r"^/([A-Za-z]:/.*)$", text)
+                if drive_match:
+                    text = drive_match.group(1)
+            if not text:
+                return ""
         text = self._expand_shell_env(text)
         text = self._expand_user(text)
         if _PATH is ntpath:
@@ -1161,6 +1327,34 @@ class Policy:
                 return pattern.pattern
         return ""
 
+    def _probe_roots(self) -> list[str]:
+        bases = [self._root_canonical]
+        hermes_home = self.env.get("HERMES_HOME", "")
+        home_canonical = self._canonical_path(hermes_home) if hermes_home else ""
+        if home_canonical and home_canonical not in bases:
+            bases.append(home_canonical)
+        names: set[str] = {*self.config.profile_roles, *self.config.operator_profiles}
+        if hermes_home:
+            parts = hermes_home.replace("\\", "/").split("/")
+            if "profiles" in parts:
+                index = parts.index("profiles")
+                if index + 1 < len(parts) and parts[index + 1]:
+                    names.add(parts[index + 1])
+        try:
+            with os.scandir(_PATH.join(self._root_canonical, "profiles")) as entries:
+                for entry in entries:
+                    if entry.is_dir():
+                        names.add(entry.name)
+        except OSError:
+            pass
+        for name in sorted(names):
+            if not name or "/" in name or "\\" in name or name in {".", ".."}:
+                continue
+            candidate = _norm(_PATH.join(self._root_canonical, "profiles", name))
+            if candidate not in bases:
+                bases.append(candidate)
+        return bases
+
     def _control_hit(self, path: str, patterns: Iterable[re.Pattern[str]], recursive: bool = False) -> str:
         if self.in_scratch(path) or self.in_workspace(path):
             return ""
@@ -1185,6 +1379,13 @@ class Policy:
                 hit = self._match(patterns, candidate)
                 if hit:
                     return hit
+            for base in self._probe_roots():
+                for suffix in _ABSOLUTE_PROBE_SUFFIXES:
+                    candidate = _norm(_PATH.join(base, suffix))
+                    if _under(candidate, path):
+                        hit = self._match(patterns, candidate)
+                        if hit:
+                            return hit
         return ""
 
     def _write_entries(self, tool_name: str, args: Mapping[str, Any]) -> list[tuple[str, bool]]:
@@ -1508,6 +1709,15 @@ class Policy:
 
         if tool_name in WRITE_TOOLS or kind == "write":
             entries = self._write_entries(tool_name, args)
+            restricted = mode != "rw" or role.scratch_only
+            if restricted and not entries:
+                if kind == "write" and self._tool_allowed(role, tool_name, suffix):
+                    return Decision()
+                return _deny(
+                    "UNKNOWN_WRITE_TARGET",
+                    f"{profile} role {role.name!r} may not call write-like tool {tool_name!r} without a "
+                    "recognisable target path; allow it in allowed_tools.",
+                )
             denial = self._check_role_paths(entries, mode, role, profile, args, shell=False)
             if denial:
                 return denial

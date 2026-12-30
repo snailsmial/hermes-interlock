@@ -423,7 +423,146 @@ def test_reviewer_runner_allowlist_keeps_read_commands(host, command):
     assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
 
 
-@pytest.mark.parametrize("command", ("find . -delete", "sed '1w out' f", "git diff --output=src/app.py"))
+@pytest.mark.parametrize("command", (("find . -delete", "sed '1w out' f", "git diff --output=src/app.py")))
 def test_readonly_without_runner_allowlist_also_denies_mutating_options(host, command):
     pol = make_role_policy(host, roles={"reviewer": {"profiles": ["reviewer"], "mode": "readonly"}})
     assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked, command
+
+
+# ------------------------------------------------------ review round 1 fixes
+def test_v4a_host_move_file_headers_are_checked(host):
+    root, ws, _env = host
+    (ws / "src").mkdir()
+    pol = make_role_policy(host)
+    protected = str(root / "role-guard.yaml")
+    cases = (
+        (
+            "*** Begin Patch\n"
+            f"*** Update File: {ws / 'src' / 'app.py'}\n@@\n-a\n+b\n"
+            f"*** Move File: {ws / 'x'} -> {protected}\n"
+            "*** End Patch\n"
+        ),
+        (
+            "*** Begin Patch\n"
+            f"*** Update File: {ws / 'src' / 'app.py'}\n@@\n-a\n+b\n"
+            f"*** Move File: {protected} -> {ws / 'y'}\n"
+            "*** End Patch\n"
+        ),
+        f"*** Begin Patch\n*** Update  File: {protected}\n@@\n-a\n+b\n*** End Patch\n",
+        (
+            "*** Begin Patch\n"
+            f"*** Add File: {ws / 'src' / 'ok.py'}\n+x\n"
+            f"*** Move  File: {ws / 'x'} -> {protected}\n"
+            "*** End Patch\n"
+        ),
+    )
+    for body in cases:
+        for profile in ("default", "builder"):
+            decision = pol.evaluate("patch", {"mode": "patch", "patch": body}, profile)
+            assert decision.code == "CONTROL_WRITE", (profile, body)
+
+
+def test_arithmetic_shift_does_not_hide_later_commands(host):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": "echo $((1<<2))\ngit push"}, "builder").code == "PUSH_BLOCKED"
+    assert (
+        pol.evaluate(
+            "terminal",
+            {"command": f"echo $((1<<2))\necho x > {root / 'role-guard.yaml'}"},
+            "default",
+        ).code
+        == "CONTROL_WRITE"
+    )
+    assert pol.evaluate("terminal", {"command": "echo $((1<<2))\nrm -rf src"}, "reviewer").blocked
+    assert (
+        pol.evaluate(
+            "terminal",
+            {"command": f"cat <<EOF\necho x\necho x > {root / 'role-guard.yaml'}"},
+            "default",
+        ).code
+        == "CONTROL_WRITE"
+    )
+
+
+def test_mcp_action_words_are_not_classified_as_reads(host):
+    pol = make_role_policy(host)
+    for tool, args in (
+        ("mcp__slack__reply_to_thread", {"channel": "c", "text": "hi"}),
+        ("mcp__db__execute_statement", {"statement": "DELETE FROM t"}),
+    ):
+        assert pol.evaluate(tool, args, "reviewer").blocked, tool
+
+
+def test_pathless_mcp_write_is_denied_for_restricted_roles(host):
+    pol = make_role_policy(host)
+    for profile in ("orchestrator", "scout"):
+        decision = pol.evaluate("mcp__github__delete_repository", {"repo": "x"}, profile)
+        assert decision.code == "UNKNOWN_WRITE_TARGET", profile
+    allowed_spec = {**ROLE_CONFIG["roles"]["orchestrator"], "allowed_tools": ["mcp__github__delete_repository"]}
+    allowed = make_role_policy(host, roles=_roles(orchestrator=allowed_spec))
+    assert allowed.evaluate("mcp__github__delete_repository", {"repo": "x"}, "orchestrator").allowed
+
+
+def test_mcp_alternate_path_arguments_are_checked(host):
+    root, ws, _env = host
+    (ws / "src").mkdir()
+    pol = make_role_policy(host)
+    protected = str(root / "role-guard.yaml")
+    for tool, args in (
+        ("mcp__fs__move_file", {"old_path": str(ws / "src" / "app.py"), "new_path": protected}),
+        ("mcp__fs__move_file", {"old_path": protected, "new_path": str(ws / "src" / "app.py")}),
+        ("mcp__filesystem__write_file", {"target_file": protected}),
+        ("mcp__fs__move_file", {"options": {"new_path": protected}}),
+        ("mcp__filesystem__write_file", {"uri": f"file://{protected}"}),
+    ):
+        assert pol.evaluate(tool, args, "default").code == "CONTROL_WRITE", (tool, args)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_operator_recursive_delete_of_protected_parents_is_denied(host, profile):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    for rel, expected in (("bin", "CONTROL_CODE"), ("scripts", "CONTROL_CODE"), ("kanban", "CONTROL_WRITE")):
+        command = f"rm -rf {root / rel}"
+        assert pol.evaluate("terminal", {"command": command}, profile).code == expected, command
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_operator_copy_and_move_into_directory_checks_every_source(host, profile):
+    root, ws, _env = host
+    (ws / "x").mkdir()
+    pol = make_role_policy(host)
+    protected_source = str(ws / "x" / "role-guard.yaml")
+    for command in (
+        f"cp {protected_source} y {root}/",
+        f"cp -t {root} {protected_source}",
+        f"cp --target-directory={root} {protected_source}",
+        f"mv {protected_source} y {root}/",
+        f"mv -t {root} {protected_source}",
+    ):
+        assert pol.evaluate("terminal", {"command": command}, profile).code == "CONTROL_WRITE", command
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_sed_in_place_option_order_is_denied(host, profile):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    target = str(root / "role-guard.yaml")
+    for command in (f"sed -e s/a/b/ -i {target}", f"sed s/a/b/ -i {target}", f"sed -i -e s/a/b/ {target}"):
+        assert pol.evaluate("terminal", {"command": command}, profile).code == "CONTROL_WRITE", command
+
+
+def test_reviewer_runner_allowlist_denies_sed_address_flag_write(host):
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": "sed '/x/Iw out' f"}, "reviewer").code == "RUNNER_DENIED"
+
+
+def test_bash_heredoc_body_commands_are_checked(host):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    command = "bash <<'EOF'\ngit push\nEOF"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED"
+    target = str(root / "role-guard.yaml")
+    write_cmd = f"bash <<'EOF'\ncp x {target}\nEOF"
+    assert pol.evaluate("terminal", {"command": write_cmd}, "default").code == "CONTROL_WRITE"

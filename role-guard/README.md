@@ -81,15 +81,22 @@ filesystem boundary at the OS level.
 
 Tools are classified rather than matched against only a short list. Host
 `write_file`/`patch`/`edit_file`/`create_file`/`apply_patch` (including a V4A
-patch body whose `Update File`, `Add File`, `Delete File` and `Move to` headers
-name paths) are checked path by path; a write call with no recognisable path is
-denied with `UNKNOWN_WRITE_TARGET`. `mcp__<server>__<tool>` is classified by its
-tool suffix: write-like suffixes run the same path checks (tier 1 included, so
-an MCP write to a contract file is `CONTROL_WRITE` even for operators and
-reviewers), shell-like suffixes run the shell checks (push gate, env overrides,
-write targets, runner allowlist), and read-like suffixes run the path-read
-checks. Native mutators `process_manage`, `skill_manage` and `cronjob_manage`
-are `MUTATING_TOOL` for restricted roles.
+patch body whose `Update File`, `Add File`, `Delete File`, `Move File: src -> dst`
+(both ends) and `Move to` headers name paths, matching the host parser's
+flexible spacing) are checked path by path; a write call with no recognisable
+path is denied with `UNKNOWN_WRITE_TARGET`. `mcp__<server>__<tool>` is classified
+by words in its tool suffix (split on `_`, `-` and camelCase): a mutating or
+action word makes the tool write-like even when another word looks read-like
+(`reply_to_thread`, `execute_statement`), write-like suffixes run the same path
+checks (tier 1 included, so an MCP write to a contract file is `CONTROL_WRITE`
+even for operators and reviewers), shell-like suffixes run the shell checks
+(push gate, env overrides, write targets, runner allowlist), and read-like
+suffixes run the path-read checks. Path-like arguments are collected recursively
+from any depth (`path`, `old_path`, `new_path`, `target_file`, `uri` including
+`file://`, list/mapping containers). For restricted roles, a write-like MCP tool
+with no recognised target path is denied `UNKNOWN_WRITE_TARGET` unless
+`allowed_tools` lists it. Native mutators `process_manage`, `skill_manage` and
+`cronjob_manage` are `MUTATING_TOOL` for restricted roles.
 
 For `readonly`, `docs_only` and `scratch_only`, **any tool not known to be
 read-only/board-safe is denied by default with `UNKNOWN_TOOL`**. Add a name or
@@ -186,14 +193,23 @@ Contract files (`orchestration.json`, evidence dirs, `role-guard.yaml`,
 roots and the current workspace.
 
 `shell_parser.py` keeps reads from looking like writes: `2>&1`, `>&2` and
-`>/dev/null` are not writes, `sed -n` reads, only `sed -i` writes, and only the
-destination of `cp`/`mv` counts. It parses every simple command in a chain
-(after assignments, wrappers, shell keywords and grouping), understands quoted
-and escaped redirect targets, `tee`/`sed -i` operands, `dd of=`, directory copy
+`>/dev/null` are not writes, `sed -n` reads, only `sed -i` writes (options may
+appear in any order, including after the script), and only the destination of
+`cp`/`mv` counts (one destination per source, including `-t`/`--target-directory`
+and directory copies). It parses every simple command in a chain (after
+assignments, wrappers, shell keywords and grouping), understands quoted and
+escaped redirect targets, `tee`/`sed -i` operands, `dd of=`, directory copy
 destinations, `rm`/`mv`/`unlink` targets and recursive deletes of parents of
-protected paths, and skips heredoc bodies so body text cannot hide a later
-command. It is still a parser, not a sandbox: command substitution, `sh -c`
-strings and code run by interpreters remain best-effort limits.
+protected paths (probing root-, profile- and home-relative protected locations
+below the deleted path, so `<root>/bin`, `<root>/scripts` and `<root>/kanban`
+are caught). `sed` addresses with `I`/`M` flags before a write command
+(`/x/Iw out`) count as writes. `<<` inside `$((...))` or `((...))` arithmetic is
+not a heredoc; non-shell heredoc bodies are skipped so body text cannot hide a
+later command, while a heredoc read by a shell interpreter (`bash <<'EOF'`, `sh`,
+…) has its body parsed as shell text, and a missing heredoc terminator leaves
+the remaining lines parsed as commands. It is still a parser, not a sandbox:
+command substitution, `sh -c` strings and code run by interpreters remain
+best-effort limits.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the

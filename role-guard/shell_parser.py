@@ -113,9 +113,17 @@ def _heredoc_spec(text: str, index: int) -> tuple[str, bool, int] | None:
     return delimiter, strip_tabs, j
 
 
-def _skip_heredoc_bodies(text: str, position: int, pending: list[tuple[str, bool]]) -> int:
-    """Return the index just after the bodies and terminators of ``pending``."""
+def _heredoc_bodies(text: str, position: int, pending: list[tuple[str, bool]]) -> tuple[list[str], int, bool]:
+    """Read the bodies and terminators of ``pending`` starting at ``position``.
+
+    Returns ``(bodies, end, complete)``. When a terminator is missing the caller must
+    not discard the remaining lines: they are parsed as ordinary shell text instead.
+    """
+    origin = position
+    bodies: list[str] = []
     for delimiter, strip_tabs in pending:
+        lines: list[str] = []
+        found = False
         while position < len(text):
             newline = text.find("\n", position)
             end = len(text) if newline == -1 else newline
@@ -123,8 +131,22 @@ def _skip_heredoc_bodies(text: str, position: int, pending: list[tuple[str, bool
             comparison = line.lstrip("\t") if strip_tabs else line
             position = len(text) if newline == -1 else newline + 1
             if comparison == delimiter:
+                found = True
                 break
-    return position
+            lines.append(line)
+        bodies.append("\n".join(lines))
+        if not found:
+            return bodies, origin, False
+    return bodies, position, True
+
+
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "mksh"})
+
+
+def _segment_is_shell(segment: str) -> bool:
+    """True when a simple command feeds its heredoc body to a shell interpreter."""
+    tokens = strip_wrappers(argv(segment))
+    return bool(tokens) and normalize_binary(tokens[0]) in _SHELL_INTERPRETERS
 
 
 def _escaped_pair(text: str, index: int, quote: str) -> bool:
@@ -148,6 +170,7 @@ def strip_comments(text: str) -> str:
     word_start = True
     dollar_run = 0
     pending: list[tuple[str, bool]] = []
+    arith_depth = 0
     i = 0
     n = len(text)
     while i < n:
@@ -164,6 +187,28 @@ def strip_comments(text: str) -> str:
                 quote = ""
                 quote_escapes = False
             i += 1
+            continue
+        if arith_depth:
+            out.append(ch)
+            if ch == "(":
+                arith_depth += 1
+            elif ch == ")":
+                arith_depth -= 1
+            i += 1
+            continue
+        if ch == "$" and text.startswith("$((", i):
+            out.append("$((")
+            arith_depth = 2
+            word_start = False
+            dollar_run = 0
+            i += 3
+            continue
+        if ch == "(" and text.startswith("((", i):
+            out.append("((")
+            arith_depth = 2
+            word_start = False
+            dollar_run = 0
+            i += 2
             continue
         if ch == "\\":
             if i + 1 < n and text[i + 1] == "\n":
@@ -208,10 +253,11 @@ def strip_comments(text: str) -> str:
             out.append(ch)
             i += 1
             if pending:
-                end = _skip_heredoc_bodies(text, i, pending)
-                out.append(text[i:end])
+                _bodies, end, complete = _heredoc_bodies(text, i, pending)
                 pending.clear()
-                i = end
+                if complete:
+                    out.append(text[i:end])
+                    i = end
             word_start = True
             dollar_run = 0
             continue
@@ -247,6 +293,7 @@ def segments(text: str) -> list[str]:
     redirect_before = False
     dollar_run = 0
     pending: list[tuple[str, bool]] = []
+    arith_depth = 0
     i = 0
     while i < len(clean):
         ch = clean[i]
@@ -269,6 +316,30 @@ def segments(text: str) -> list[str]:
             redirect_before = False
             dollar_run = 0
             i += 1
+            continue
+        if arith_depth:
+            buf.append(ch)
+            if ch == "(":
+                arith_depth += 1
+            elif ch == ")":
+                arith_depth -= 1
+            redirect_before = False
+            dollar_run = 0
+            i += 1
+            continue
+        if ch == "$" and clean.startswith("$((", i):
+            buf.append("$((")
+            arith_depth = 2
+            redirect_before = False
+            dollar_run = 0
+            i += 3
+            continue
+        if ch == "(" and clean.startswith("((", i):
+            buf.append("((")
+            arith_depth = 2
+            redirect_before = False
+            dollar_run = 0
+            i += 2
             continue
         if ch == "\\":
             if i + 1 < len(clean) and clean[i + 1] == "\n":
@@ -304,12 +375,21 @@ def segments(text: str) -> list[str]:
                 continue
         if ch in "\n;|":
             parts.append("".join(buf))
+            current = parts[-1]
             buf = []
             redirect_before = False
             dollar_run = 0
             if ch == "\n" and pending:
-                i = _skip_heredoc_bodies(clean, i + 1, pending)
+                bodies, end, complete = _heredoc_bodies(clean, i + 1, pending)
                 pending.clear()
+                if complete:
+                    if _segment_is_shell(current):
+                        for body in bodies:
+                            if body.strip():
+                                parts.extend(segments(body))
+                    i = end
+                else:
+                    i += 1
             else:
                 i += 1
             continue
@@ -537,6 +617,7 @@ def redirect_targets(segment: str) -> list[str]:
     quote = ""
     quote_escapes = False
     dollar_run = 0
+    arith_depth = 0
     n = len(segment)
     while i < n:
         ch = segment[i]
@@ -551,6 +632,21 @@ def redirect_targets(segment: str) -> list[str]:
                 quote = ""
                 quote_escapes = False
             i += 1
+            continue
+        if arith_depth:
+            if ch == "(":
+                arith_depth += 1
+            elif ch == ")":
+                arith_depth -= 1
+            i += 1
+            continue
+        if ch == "$" and segment.startswith("$((", i):
+            arith_depth = 2
+            i += 3
+            continue
+        if ch == "(" and segment.startswith("((", i):
+            arith_depth = 2
+            i += 2
             continue
         if ch == "\\" and i + 1 < n:
             i += 2
@@ -594,18 +690,30 @@ def redirect_targets(segment: str) -> list[str]:
 
 
 def sed_inplace(tokens: list[str]) -> bool:
-    """True when a sed invocation edits in place."""
+    """True when a sed invocation edits in place, scanning options in any order."""
     if not tokens or normalize_binary(tokens[0]) not in _SED:
         return False
-    for token in tokens[1:]:
+    rest = tokens[1:]
+    i = 0
+    while i < len(rest):
+        token = rest[i]
         if token == "--":
             return False
+        if token in ("-e", "--expression", "-f", "--file"):
+            i += 2
+            continue
+        if token.startswith(("--expression=", "--file=")):
+            i += 1
+            continue
         if token.startswith("--in-place"):
             return True
+        if token.startswith("-") and not token.startswith("--") and len(token) > 2 and token[:2] in ("-e", "-f"):
+            # attached script argument (`-es/a/b/`), not an option cluster
+            i += 1
+            continue
         if token.startswith("-") and not token.startswith("--") and "i" in token[1:]:
             return True
-        if not token.startswith("-"):
-            break
+        i += 1
     return False
 
 
@@ -697,6 +805,8 @@ def _sed_script_writes(script: str) -> bool:
                 i += 1
                 continue
             break
+        while i < n and script[i] in "IM":
+            i += 1
         while i < n and script[i] in " \t":
             i += 1
         if i < n and script[i] == "!":
@@ -791,8 +901,58 @@ def _non_option_operands(rest: list[str], value_options: frozenset[str] = frozen
     return operands
 
 
+def _copy_operands(rest: list[str], value_options: frozenset[str]) -> tuple[list[str], str | None]:
+    """Operands of cp/mv/install/ln/rsync with ``-t`` tracked separately."""
+    operands: list[str] = []
+    target_dir: str | None = None
+    i = 0
+    after_separator = False
+    while i < len(rest):
+        token = rest[i]
+        if after_separator:
+            operands.append(token)
+            i += 1
+            continue
+        if token == "--":
+            after_separator = True
+            i += 1
+            continue
+        if token in ("-t", "--target-directory"):
+            if i + 1 < len(rest):
+                target_dir = rest[i + 1]
+            i += 2
+            continue
+        if token.startswith("--target-directory="):
+            target_dir = token.split("=", 1)[1]
+            i += 1
+            continue
+        if token.startswith("-t") and not token.startswith("--") and len(token) > 2:
+            target_dir = token[2:]
+            i += 1
+            continue
+        if token in value_options:
+            i += 2
+            continue
+        if token.startswith("-") and token != "-":
+            i += 1
+            continue
+        operands.append(token)
+        i += 1
+    return operands, target_dir
+
+
+def _directory_destinations(destination: str, sources: list[str]) -> list[str]:
+    base = destination.rstrip("/\\")
+    targets: list[str] = []
+    for source in sources:
+        name = os.path.basename(source.rstrip("/\\"))
+        if name:
+            targets.append((base or "/") + "/" + name)
+    return targets or [destination]
+
+
 def copy_destination(tokens: list[str]) -> list[str]:
-    """Destination operands of cp/mv/install/ln/rsync/tee/dd/truncate."""
+    """Destination operands of cp/mv/install/ln/rsync/tee/dd/truncate, one per source."""
     if not tokens:
         return []
     binary = normalize_binary(tokens[0])
@@ -801,26 +961,23 @@ def copy_destination(tokens: list[str]) -> list[str]:
         return [t for t in _non_option_operands(rest) if t and t not in _NULL_SINKS]
     if binary == "dd":
         return [t[3:] for t in rest if t.startswith("of=") and t[3:]]
-    for idx, token in enumerate(rest):
-        if token in ("-t", "--target-directory"):
-            return rest[idx + 1 : idx + 2]
-        if token.startswith("--target-directory="):
-            return [token.split("=", 1)[1]]
-        if token.startswith("-t") and not token.startswith("--") and len(token) > 2:
-            return [token[2:]]
-    operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS.get(binary, frozenset()))
-    if not operands:
-        return []
+    operands, target_dir = _copy_operands(rest, _COPY_VALUE_OPTIONS.get(binary, frozenset()))
     if binary == "truncate":
         return operands
-    if len(operands) < 2:
+    if target_dir is not None:
+        if not operands:
+            return [target_dir]
+        return _directory_destinations(target_dir, operands)
+    if not operands:
+        return []
+    if len(operands) == 1:
         return operands[-1:]
     destination = operands[-1]
-    source = operands[-2]
+    sources = operands[:-1]
     if destination.endswith(("/", "\\")) or os.path.isdir(destination):
-        name = os.path.basename(source.rstrip("/\\"))
-        if name:
-            return [destination.rstrip("/\\") + "/" + name]
+        return _directory_destinations(destination, sources)
+    if len(sources) > 1:
+        return [destination, *_directory_destinations(destination, sources)]
     return [destination]
 
 
@@ -835,8 +992,11 @@ def _command_targets(tokens: list[str]) -> list[str]:
     binary = normalize_binary(tokens[0])
     rest = tokens[1:]
     if binary == "mv":
-        operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS["mv"])
-        targets = list(operands[:-1]) if len(operands) > 1 else []
+        operands, target_dir = _copy_operands(rest, _COPY_VALUE_OPTIONS["mv"])
+        if target_dir is not None:
+            targets = list(operands)
+        else:
+            targets = list(operands[:-1]) if len(operands) > 1 else []
         targets.extend(copy_destination(tokens))
         return targets
     if binary in _COPY:
@@ -898,8 +1058,8 @@ def recursive_delete_targets(text: str, *, windows: bool = False) -> list[str]:
             if binary == "rm" and _rm_recursive(tokens) or binary == "rmdir":
                 targets.extend(_non_option_operands(rest))
             elif binary == "mv":
-                operands = _non_option_operands(rest, _COPY_VALUE_OPTIONS["mv"])
-                if any(token in ("-t", "--target-directory") for token in rest):
+                operands, target_dir = _copy_operands(rest, _COPY_VALUE_OPTIONS["mv"])
+                if target_dir is not None:
                     targets.extend(operands)
                 elif len(operands) > 1:
                     targets.extend(operands[:-1])
