@@ -125,6 +125,11 @@ def _expand_path(raw: str, key: str) -> Path:
         raise ContractError("CONFIG_INVALID", f"{key} {raw!r} cannot be expanded: {exc}") from exc
 
 
+def expand_path(raw: str, key: str = "path") -> Path:
+    """Public wrapper so commands and hooks expand configured paths fail-closed."""
+    return _expand_path(raw, key)
+
+
 def resolve_state_dir(
     env: Mapping[str, str] | None = None, shared: Mapping[str, Any] | None = None, root: Path | None = None
 ) -> Path:
@@ -163,17 +168,20 @@ def _build_settings(source: Mapping[str, str], shared: Mapping[str, Any], root: 
         return default if value is None else value
 
     shared_key_file = _config_str(pick("evidence_key_file", ""), "evidence_key_file")
+    key_file = str(
+        source.get("HERMES_GATE_EVIDENCE_KEY_FILE")
+        or source.get("HERMES_REVIEW_EVIDENCE_KEY_FILE")  # deprecated alias
+        or shared_key_file
+        or ""
+    )
+    if key_file.strip():
+        _expand_path(key_file.strip(), "evidence_key_file")
     return Settings(
         state_dir=resolve_state_dir(source, shared, root),
         lock_timeout_seconds=_config_int(pick("lock_timeout_seconds", 600), "lock_timeout_seconds"),
         cmd_timeout_seconds=_config_int(pick("cmd_timeout_seconds", 900), "cmd_timeout_seconds"),
         allow_repo_overlay=_config_bool(pick("allow_repo_overlay", False), "allow_repo_overlay"),
-        evidence_key_file=str(
-            source.get("HERMES_GATE_EVIDENCE_KEY_FILE")
-            or source.get("HERMES_REVIEW_EVIDENCE_KEY_FILE")  # deprecated alias
-            or shared_key_file
-            or ""
-        ),
+        evidence_key_file=key_file,
         tty_approval_timeout_seconds=_config_int(
             pick("tty_approval_timeout_seconds", 120), "tty_approval_timeout_seconds"
         ),

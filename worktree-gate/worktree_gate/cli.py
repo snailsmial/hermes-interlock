@@ -246,7 +246,7 @@ def _receipt_key_path(settings: config.Settings) -> Path:
     """The host-shared key file: the configured path, else ``<state_dir>/receipt.key``."""
     configured = (settings.evidence_key_file or "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return config.expand_path(configured, "evidence_key_file")
     return settings.state_dir / evidence.RECEIPT_KEY_NAME
 
 

@@ -71,7 +71,6 @@ def test_allow_repo_overlay_true_values_enable_overlays(tmp_path, value):
         "extra_safe_env: [PATH, 1]\n",
         "state_dir: 123\n",
         "state_dir: 2026-13-45\n",
-        "state_dir: ~nosuchuser/x\n",
         "evidence_key_file: []\n",
         "enforce: maybe\n",
         "just-a-list\n",
@@ -81,6 +80,23 @@ def test_bad_config_yaml_and_types_raise_config_invalid(tmp_path, text):
     with pytest.raises(ContractError) as exc:
         _settings(tmp_path, text)
     assert exc.value.code == "CONFIG_INVALID"
+
+
+def test_unexpandable_configured_paths_raise_config_invalid(tmp_path, monkeypatch):
+    """``~user`` with no such user is CONFIG_INVALID for every path key.
+
+    On Windows ``ntpath.expanduser`` guesses a sibling home only when ``USERNAME``
+    matches the last part of ``USERPROFILE``; otherwise it leaves ``~user``
+    unexpanded and ``Path.expanduser`` raises.  Keep that mismatch explicit so
+    this test does not depend on the runner's profile layout.
+    """
+    monkeypatch.setenv("USERNAME", "builder")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "profiles" / "someone-else"))
+    for text in ("state_dir: ~nosuchuser/x\n", "evidence_key_file: ~nosuchuser/k\n"):
+        with pytest.raises(ContractError) as exc:
+            _settings(tmp_path, text)
+        assert exc.value.code == "CONFIG_INVALID"
+        assert "worktree-gate.yaml" in str(exc.value)
 
 
 def test_null_config_values_mean_the_default(tmp_path):

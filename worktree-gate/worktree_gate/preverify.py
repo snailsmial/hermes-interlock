@@ -474,9 +474,13 @@ def _task_receipts(dirs: Iterable[Path], board: str, task: str) -> list[Path]:
 def _receipt_key(context: Context) -> bytes:
     try:
         settings = config.load_settings(root=context.root)
+        path = (
+            config.expand_path(settings.evidence_key_file.strip(), "evidence_key_file")
+            if (settings.evidence_key_file or "").strip()
+            else None
+        )
     except ContractError as exc:
         raise _Unavailable(str(exc)) from exc
-    path = Path(settings.evidence_key_file).expanduser() if settings.evidence_key_file else None
     candidate = path or (context.state_dir / evidence.RECEIPT_KEY_NAME)
     try:
         return evidence.validate_key(candidate, forbidden_roots=(context.repo,))
