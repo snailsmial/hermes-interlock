@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from batch_integrate import cli, config, pr_metadata, runner
-from support import git, make_branch, make_key, make_repo, write_board, write_receipt
+from support import evidence_material, git, make_branch, make_key, make_repo, write_board, write_receipt
 
 MINIMAL = {
     "run": ["run", "--branch", "card/a", "--preset", "verify"],
@@ -116,7 +116,7 @@ def test_pr_metadata_cites_a_verified_receipt(
     key_path = tmp_path / "receipt.key"
     key = make_key(key_path)
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=head, preset="verify")
+    write_receipt(evidence, key, commit=head, preset="verify", **evidence_material(board, repo, head))
     monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key_path))
 
     code = cli.dispatch(
@@ -195,6 +195,15 @@ def test_run_distinguishes_a_missing_shell_from_a_failed_preset(
         def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
             raise ContractError("POSIX_SHELL_MISSING", "no POSIX shell found")
 
+        def lock_exclusive(self, fd: int, **kwargs: object) -> None:
+            return None
+
+        def write_lock_owner(self, fd: int, text: str) -> None:
+            return None
+
+        def unlock(self, fd: int) -> None:
+            return None
+
     monkeypatch.setattr(_platform, "current", lambda: MissingShell())
     missing_code = cli.dispatch(parse(["run", "--manifest", str(board), "--branch", "card/a", "--preset", "verify"]))
     missing = capsys.readouterr()
@@ -228,7 +237,7 @@ def test_pr_metadata_accepts_a_receipt_key_checked_by_a_private_windows_acl(
     key = make_key(key_path)
     key_path.chmod(0o666)
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=head, preset="verify")
+    write_receipt(evidence, key, commit=head, preset="verify", **evidence_material(board, repo, head))
     monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key_path))
     monkeypatch.setattr(_platform, "current", lambda: _platform.WindowsPlatform())
     monkeypatch.setattr(_platform, "_windows_acl_is_private", lambda path: True)
@@ -325,7 +334,7 @@ def test_pr_metadata_resolves_branch_ref_to_full_commit_for_receipt_lookup(
     key_path = tmp_path / "receipt.key"
     key = make_key(key_path)
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=full_head, preset="verify")
+    write_receipt(evidence, key, commit=full_head, preset="verify", **evidence_material(board, repo, full_head))
     monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key_path))
 
     code = cli.dispatch(

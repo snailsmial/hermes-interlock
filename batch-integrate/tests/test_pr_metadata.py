@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 from batch_integrate import config, pr_metadata, receipt_store
 from batch_integrate import manifest as board_manifest
 from batch_integrate.errors import ContractError
-from support import git, make_branch, make_key, make_repo, write_board, write_receipt
+from support import add_origin, evidence_material, git, make_branch, make_key, make_repo, write_board, write_receipt
 
 SECTIONS = ("## Summary", "## Evidence", "## Merge Danger")
 
@@ -42,8 +43,9 @@ def test_metadata_with_receipts_names_the_commit_the_presets_and_the_exit_code(t
     head = _head(repo)
     key = make_key(tmp_path / "receipt.key")
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=head, preset="verify")
-    write_receipt(evidence, key, commit=head, preset="lint", checks=["lint", "fmt"])
+    material = evidence_material(board.path, repo, head)
+    write_receipt(evidence, key, commit=head, preset="verify", **material)
+    write_receipt(evidence, key, commit=head, preset="lint", checks=["lint", "fmt"], **material)
     chain = receipt_store.for_commit(receipt_store.collect([evidence], key=key), head)
 
     meta = pr_metadata.build(
@@ -120,8 +122,9 @@ def test_unverified_and_legacy_receipts_are_counted_not_trusted(tmp_path: Path) 
     key = make_key(tmp_path / "receipt.key")
     other = make_key(tmp_path / "other.key")
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=head, preset="verify")
-    write_receipt(evidence, other, commit=head, preset="lint")
+    material = evidence_material(board.path, repo, head)
+    write_receipt(evidence, key, commit=head, preset="verify", **material)
+    write_receipt(evidence, other, commit=head, preset="lint", **material)
     collected = receipt_store.collect([evidence], key=key)
 
     meta = pr_metadata.build(
@@ -170,8 +173,9 @@ def test_failing_and_foreign_board_receipts_never_produce_verified_evidence(tmp_
     head = _head(repo)
     key = make_key(tmp_path / "receipt.key")
     evidence = tmp_path / "evidence"
-    write_receipt(evidence, key, commit=head, board="demo", preset="verify", exit_code=1)
-    write_receipt(evidence, key, commit=head, board="other-board", preset="lint", exit_code=0)
+    material = evidence_material(board.path, repo, head)
+    write_receipt(evidence, key, commit=head, board="demo", preset="verify", exit_code=1, **material)
+    write_receipt(evidence, key, commit=head, board="other-board", preset="lint", exit_code=0, **material)
     collected = receipt_store.collect([evidence], key=key)
 
     meta = pr_metadata.build(
@@ -185,13 +189,17 @@ def test_failing_and_foreign_board_receipts_never_produce_verified_evidence(tmp_
     assert meta.fallback is True
     assert meta.presets == ()
     assert meta.receipts == ()
+    assert meta.failures == (("verify", 1),)
     assert "Fallback (pre-receipt path)" in meta.body
+    assert "`verify`: failed with exit 1" in meta.body
+    assert "did not verify" not in meta.body
     assert "EVIDENCE_NONZERO_EXIT" in meta.body
 
 
 def test_open_pull_request_passes_head_strips_refs_heads_and_raises_on_gh_failure(tmp_path: Path) -> None:
     board, repo = _board_and_repo(tmp_path)
     head = _head(repo)
+    add_origin(repo, tmp_path / "remote", "card/alpha")
     meta = pr_metadata.build(
         board,
         head=head,
@@ -270,6 +278,7 @@ def test_unicode_git_output_metadata_preserves_commit_title(
             **kwargs,
         )
 
+    add_origin(repo, tmp_path / "remote", "card/unicode")
     result = pr_metadata.open_pull_request(meta, head_ref="card/unicode", repo_root=repo, runner=local_gh)
     assert result.stdout == "Góp ý 日本語"
 
@@ -322,6 +331,7 @@ def test_unicode_git_output_legacy_commit_without_encoding_fails_closed(tmp_path
 def test_unicode_git_output_gh_diagnostics_are_lossy(tmp_path: Path, exit_code: int) -> None:
     board, repo = _board_and_repo(tmp_path)
     meta = pr_metadata.build(board, head=_head(repo), branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+    add_origin(repo, tmp_path / "remote", "card/alpha")
     calls = []
 
     def local_gh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
@@ -346,3 +356,156 @@ def test_unicode_git_output_gh_diagnostics_are_lossy(tmp_path: Path, exit_code: 
         assert result.stdout == "url\ufffd"
         assert result.stderr == "err\ufffd"
     assert len(calls) == 1
+
+
+def test_receipts_with_a_stale_manifest_or_tree_are_reported_and_never_cited(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    evidence = tmp_path / "evidence"
+    material = evidence_material(board.path, repo, head)
+    write_receipt(
+        evidence,
+        key,
+        commit=head,
+        preset="verify",
+        tree=material["tree"],
+        manifest="sha256:" + "a" * 64,
+    )
+    write_receipt(
+        evidence,
+        key,
+        commit=head,
+        preset="lint",
+        tree="1" * 40,
+        manifest=material["manifest"],
+    )
+    collected = receipt_store.collect([evidence], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=collected,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is True
+    assert meta.presets == ()
+    assert meta.receipts == ()
+    assert "EVIDENCE_MANIFEST_MISMATCH" in meta.body
+    assert "EVIDENCE_TREE_MISMATCH" in meta.body
+    assert "did not verify" in meta.body
+
+
+def test_a_signed_failure_is_listed_apart_from_passes_and_not_claimed_as_absent(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    evidence = tmp_path / "evidence"
+    material = evidence_material(board.path, repo, head)
+    write_receipt(evidence, key, commit=head, preset="lint", exit_code=0, **material)
+    write_receipt(evidence, key, commit=head, preset="verify", exit_code=7, **material)
+    collected = receipt_store.collect([evidence], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=collected,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is False
+    assert meta.presets == ("lint",)
+    assert meta.failures == (("verify", 7),)
+    assert "`lint`: exit 0" in meta.body
+    assert "`verify`: failed with exit 7" in meta.body
+    assert "did not verify" not in meta.body
+    assert "Presets covered: `lint`." in meta.body
+
+
+def test_receipts_for_removed_presets_and_internal_review_are_excluded(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    evidence = tmp_path / "evidence"
+    material = evidence_material(board.path, repo, head)
+    write_receipt(evidence, key, commit=head, preset="old-preset", **material)
+    write_receipt(evidence, key, commit=head, preset="_review", **material)
+    collected = receipt_store.collect([evidence], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=collected,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is True
+    assert meta.presets == ()
+    assert meta.receipts == ()
+    assert "EVIDENCE_PRESET_UNKNOWN" in meta.body
+    assert "`_review`" not in meta.body
+    assert "old-preset" not in meta.presets
+
+
+def test_open_pr_refuses_to_attest_a_signed_failing_receipt(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    evidence = tmp_path / "evidence"
+    write_receipt(evidence, key, commit=head, preset="verify", exit_code=7, **evidence_material(board.path, repo, head))
+    collected = receipt_store.collect([evidence], key=key)
+    meta = pr_metadata.build(board, head=head, branches=("card/alpha",), chain=collected, settings=_settings(tmp_path))
+
+    def never_called(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("gh must not run when a signed receipt reports a failing preset")
+
+    with pytest.raises(ContractError) as exc:
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=never_called)
+    assert exc.value.code == "EVIDENCE_FAILING"
+
+
+def test_open_pr_refuses_an_unpushed_or_outdated_remote_branch_without_calling_gh(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    meta = pr_metadata.build(board, head=head, branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+    add_origin(repo, tmp_path / "remote")
+
+    def never_called(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("gh must not run when origin does not hold the attested commit")
+
+    with pytest.raises(ContractError) as unpushed:
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=never_called)
+    assert unpushed.value.code == "HEAD_DRIFT"
+    assert "origin/card/alpha" in unpushed.value.detail
+
+    git(repo, "push", "-q", "origin", "refs/heads/main:refs/heads/card/alpha")
+    with pytest.raises(ContractError) as outdated:
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=never_called)
+    assert outdated.value.code == "HEAD_DRIFT"
+    assert "origin/card/alpha" in outdated.value.detail
+
+
+def test_open_pr_passes_a_plain_branch_name_for_a_remote_base_ref(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    add_origin(repo, tmp_path / "remote", "card/alpha")
+    base_meta = pr_metadata.build(board, head=head, branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+    recorded: list[list[str]] = []
+
+    def ok_runner(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        recorded.append(args)
+        return SimpleNamespace(returncode=0, stdout="https://example.invalid/pr/1\n", stderr="")
+
+    for ref, expected in (
+        ("refs/remotes/origin/main", "main"),
+        ("refs/remotes/origin/feature/x", "feature/x"),
+        ("refs/heads/release", "release"),
+    ):
+        meta = replace(base_meta, base_ref=ref)
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=ok_runner)
+        args = recorded[-1]
+        assert args[args.index("--base") + 1] == expected

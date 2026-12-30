@@ -31,7 +31,7 @@ def test_merges_disjoint_branches_and_leaves_every_source_untouched(tmp_path: Pa
         repo,
         presets={"verify": {"command": "test -f alpha.txt && test -f nested/beta.txt"}},
     )
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
 
     main_before = git(repo, "rev-parse", "main").stdout.strip()
     status_before = git(repo, "status", "--porcelain").stdout
@@ -60,7 +60,7 @@ def test_conflicting_branches_abort_cleanly_and_leave_no_half_merge(tmp_path: Pa
     make_branch(repo, "card/one", {"shared.txt": "one\n"})
     make_branch(repo, "card/two", {"shared.txt": "two\n"})
     board = _board(tmp_path, repo)
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
     main_before = git(repo, "rev-parse", "main").stdout.strip()
     branches_before = {name: git(repo, "rev-parse", name).stdout.strip() for name in ("card/one", "card/two")}
 
@@ -84,7 +84,7 @@ def test_a_failing_preset_fails_the_run_and_still_cleans_up(tmp_path: Path) -> N
     repo = make_repo(tmp_path / "repo")
     make_branch(repo, "card/green", {"green.txt": "ok\n"})
     board = _board(tmp_path, repo, presets={"verify": {"command": "exit 7"}})
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
 
     result = runner.integrate(board, ["card/green"], "verify", settings=settings)
 
@@ -100,7 +100,7 @@ def test_unknown_branch_and_preset_fail_before_creating_a_worktree(tmp_path: Pat
     repo = make_repo(tmp_path / "repo")
     make_branch(repo, "card/real", {"real.txt": "ok\n"})
     board = _board(tmp_path, repo, presets={"check": {"command": "true"}})
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
 
     with pytest.raises(ContractError) as missing_branch:
         runner.integrate(board, ["card/ghost"], "check", settings=settings)
@@ -122,15 +122,24 @@ def test_the_preset_runs_through_the_platform_seam_and_reports_its_real_exit_cod
     board = _board(
         tmp_path,
         repo,
-        presets={"verify": {"command": "custom-preset --flag", "timeout_seconds": 3}},
+        presets={"verify": {"command": "custom-preset --flag", "timeout_seconds": 10}},
     )
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
     calls: list[tuple[str, dict[str, object]]] = []
 
     class FakePlatform:
         def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
             calls.append((command, kwargs))
             return 7, False
+
+        def lock_exclusive(self, fd: int, **kwargs: object) -> None:
+            return None
+
+        def write_lock_owner(self, fd: int, text: str) -> None:
+            return None
+
+        def unlock(self, fd: int) -> None:
+            return None
 
     monkeypatch.setattr(runner._platform, "current", lambda: FakePlatform())
 
@@ -142,7 +151,7 @@ def test_the_preset_runs_through_the_platform_seam_and_reports_its_real_exit_cod
     assert len(calls) == 1
     command, kwargs = calls[0]
     assert command == "custom-preset --flag"
-    assert kwargs["timeout"] == 3
+    assert kwargs["timeout"] == 10
     assert kwargs["grace_seconds"] == runner.GRACE_SECONDS
     assert kwargs["env"]["HERMES_INTEGRATION"] == "1"
     assert Path(str(kwargs["cwd"])).name == "worktree"
@@ -155,11 +164,20 @@ def test_a_shell_that_cannot_start_is_a_named_contract_error_and_still_cleans_up
     repo = make_repo(tmp_path / "repo")
     make_branch(repo, "card/noshell", {"noshell.txt": "ok\n"})
     board = _board(tmp_path, repo)
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
 
     class MissingShell:
         def supervise(self, command: str, **kwargs: object) -> tuple[int, bool]:
             raise ContractError("POSIX_SHELL_MISSING", "no POSIX shell found")
+
+        def lock_exclusive(self, fd: int, **kwargs: object) -> None:
+            return None
+
+        def write_lock_owner(self, fd: int, text: str) -> None:
+            return None
+
+        def unlock(self, fd: int) -> None:
+            return None
 
     monkeypatch.setattr(runner._platform, "current", lambda: MissingShell())
 
@@ -176,7 +194,7 @@ def test_keep_leaves_the_worktree_for_inspection_and_reports_why(tmp_path: Path)
     repo = make_repo(tmp_path / "repo")
     make_branch(repo, "card/kept", {"kept.txt": "ok\n"})
     board = _board(tmp_path, repo)
-    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"))
+    settings = config.Settings(tmp_worktree_root=str(tmp_path / "tmp"), state_dir=tmp_path / "state")
 
     result = runner.integrate(board, ["card/kept"], "verify", settings=settings, keep=True)
 

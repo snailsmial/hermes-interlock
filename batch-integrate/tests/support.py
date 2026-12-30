@@ -143,6 +143,24 @@ def canonical(payload: dict[str, object]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def add_origin(repo: Path, path: Path, *branches: str) -> Path:
+    """Add a local bare remote named ``origin`` and optionally publish branches."""
+    remote = path / "origin.git"
+    remote.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True, capture_output=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    for branch in branches:
+        git(repo, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
+    return remote
+
+
+def evidence_material(board_path: Path, repo: Path, head: str) -> dict[str, str]:
+    """The manifest digest and tree a valid receipt for ``head`` must attest."""
+    tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+    digest = "sha256:" + hashlib.sha256(board_path.read_bytes()).hexdigest()
+    return {"tree": tree, "manifest": digest}
+
+
 def receipt_payload(
     key: bytes,
     *,
@@ -152,6 +170,9 @@ def receipt_payload(
     preset: str = "verify",
     checks: list[str] | None = None,
     exit_code: int = 0,
+    timed_out: bool = False,
+    tree: str | None = None,
+    manifest: str | None = None,
     runner: str = "worker",
 ) -> dict[str, object]:
     return {
@@ -163,8 +184,18 @@ def receipt_payload(
             "preset": preset,
             "checks": sorted(checks if checks is not None else [preset]),
         },
-        "resolvedDependencies": {"commit": commit, "tree": commit, "manifest": "0" * 64},
-        "result": {"exitCode": exit_code, "timedOut": False, "started": 1.0, "ended": 2.0, "recordedAt": 3.0},
+        "resolvedDependencies": {
+            "commit": commit,
+            "tree": commit if tree is None else tree,
+            "manifest": ("0" * 64) if manifest is None else manifest,
+        },
+        "result": {
+            "exitCode": exit_code,
+            "timedOut": timed_out,
+            "started": 1.0,
+            "ended": 2.0,
+            "recordedAt": 3.0,
+        },
     }
 
 

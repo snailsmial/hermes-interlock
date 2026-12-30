@@ -59,10 +59,10 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return parser
 
 
-def _board(args: argparse.Namespace) -> manifest.BoardManifest:
+def _board(args: argparse.Namespace, settings: config.Settings | None = None) -> manifest.BoardManifest:
     if args.manifest:
         return manifest.load(args.manifest)
-    return manifest.load_board(config.resolve_board(args.board))
+    return manifest.load_board(config.resolve_board(args.board), settings=settings)
 
 
 def _has_board(args: argparse.Namespace) -> bool:
@@ -70,8 +70,8 @@ def _has_board(args: argparse.Namespace) -> bool:
 
 
 def _run(args: argparse.Namespace) -> int:
-    board = _board(args)
     settings = config.load_settings()
+    board = _board(args, settings)
     result = runner.integrate(board, args.branch, args.preset, settings=settings, keep=args.keep)
     if args.json:
         print(
@@ -85,6 +85,9 @@ def _run(args: argparse.Namespace) -> int:
                     "error": result.error,
                     "conflict_paths": list(result.conflict_paths),
                     "cleaned": result.cleaned,
+                    "temp_dir": result.temp_dir,
+                    "output": result.output,
+                    "cleanup": list(result.cleanup),
                 }
             )
         )
@@ -95,6 +98,11 @@ def _run(args: argparse.Namespace) -> int:
             lines.append(f"error {result.error}")
         if result.conflict_paths:
             lines.append("conflicts " + " ".join(result.conflict_paths))
+        if result.output:
+            lines.append("output:")
+            lines.extend(result.output.rstrip("\n").splitlines())
+        if result.cleanup:
+            lines.append("cleanup " + "; ".join(result.cleanup))
         if not result.cleaned:
             lines.append(f"kept {Path(result.temp_dir) / 'worktree'}")
         print("\n".join(lines))
@@ -107,8 +115,8 @@ def _resolve_head(repo_root: Path, head: str) -> str:
 
 
 def _pr_metadata(args: argparse.Namespace) -> int:
-    board = _board(args)
     settings = config.load_settings()
+    board = _board(args, settings)
     head = _resolve_head(board.repo_root, args.head)
     key: bytes | None = None
     try:
@@ -125,6 +133,12 @@ def _pr_metadata(args: argparse.Namespace) -> int:
         settings=settings,
     )
     draft = settings.default_pr_draft if args.draft is None else bool(args.draft)
+    if args.out:
+        destination = Path(args.out).expanduser()
+        try:
+            destination.write_text(meta.body, encoding="utf-8")
+        except OSError as exc:
+            raise ContractError("OUT_UNWRITABLE", f"{destination}: {exc}") from exc
     if args.open_pr:
         pr_metadata.open_pull_request(
             meta,
@@ -132,8 +146,6 @@ def _pr_metadata(args: argparse.Namespace) -> int:
             head_ref=args.head_branch,
             repo_root=board.repo_root,
         )
-    if args.out:
-        Path(args.out).expanduser().write_text(meta.body, encoding="utf-8")
     if args.json:
         print(json.dumps(pr_metadata.as_json(meta)))
     else:
@@ -144,11 +156,11 @@ def _pr_metadata(args: argparse.Namespace) -> int:
 
 
 def _pr_check(args: argparse.Namespace) -> int:
-    board = _board(args) if _has_board(args) else None
     settings = config.load_settings()
+    board = _board(args, settings) if _has_board(args) else None
     try:
-        body = Path(args.body_file).expanduser().read_text(encoding="utf-8")
-    except OSError as exc:
+        body = Path(args.body_file).expanduser().read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
         raise ContractError("BODY_UNREADABLE", f"{args.body_file}: {exc}") from exc
     if board is not None:
         repo_root: Path | None = board.repo_root

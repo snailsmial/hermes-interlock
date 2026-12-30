@@ -61,10 +61,13 @@ class Receipt:
     keyid: str
     verified: bool
     error: str = ""
+    manifest: str = ""
+    tree: str = ""
+    timed_out: bool = False
 
 
 def keyid(key: bytes) -> str:
-    return "sha256:" + hashlib.sha256(key).hexdigest()
+    return "sha256:" + hashlib.sha256(key).digest().hex()
 
 
 def canonical(payload: Mapping[str, Any]) -> bytes:
@@ -165,6 +168,9 @@ def _describe(receipt: Mapping[str, Any]) -> dict[str, Any]:
         "commit": str(deps.get("commit", receipt.get("head", ""))),
         "exit_code": result.get("exitCode", receipt.get("exit_code")),
         "keyid": str(builder.get("keyid", "")),
+        "manifest": deps.get("manifest") if isinstance(deps.get("manifest"), str) else "",
+        "tree": deps.get("tree") if isinstance(deps.get("tree"), str) else "",
+        "timed_out": result.get("timedOut") is True,
     }
 
 
@@ -212,6 +218,26 @@ def read(path: str | Path, *, key: bytes | None = None, allow_legacy: bool = Fal
             return replace(found, error="RECEIPT_INVALID")
         if not all(value for value in (found.board, found.task, found.preset, found.commit)) or not found.keyid:
             return replace(found, error="RECEIPT_INVALID")
+        deps = receipt.get("resolvedDependencies")
+        deps = deps if isinstance(deps, Mapping) else {}
+        result = receipt.get("result")
+        result = result if isinstance(result, Mapping) else {}
+        params = receipt.get("externalParameters")
+        checks = params.get("checks") if isinstance(params, Mapping) else None
+        if (
+            not isinstance(deps.get("manifest"), str)
+            or not deps.get("manifest")
+            or not isinstance(deps.get("tree"), str)
+            or not deps.get("tree")
+            or not isinstance(checks, list)
+            or not all(isinstance(item, str) for item in checks)
+            or not isinstance(result.get("exitCode"), int)
+            or isinstance(result.get("exitCode"), bool)
+            or ("timedOut" in result and not isinstance(result.get("timedOut"), bool))
+            or not isinstance(result.get("recordedAt"), (int, float))
+            or isinstance(result.get("recordedAt"), bool)
+        ):
+            return replace(found, error="RECEIPT_INVALID")
         if not found.keyid.isascii() or not _KEYID.fullmatch(found.keyid):
             return replace(found, error="RECEIPT_INVALID")
         if not hmac.compare_digest(found.keyid.encode("ascii"), keyid(key).encode("ascii")):
@@ -253,6 +279,8 @@ def for_commit(
     *,
     board: str | None = None,
     require_pass: bool = True,
+    manifest: str | None = None,
+    tree: str | None = None,
 ) -> tuple[Receipt, ...]:
     """Verified receipts matching this commit (and board when given); passing ones by default."""
     return tuple(
@@ -261,5 +289,7 @@ def for_commit(
         if item.verified
         and item.commit == commit
         and (board is None or item.board == board)
-        and (not require_pass or item.exit_code == 0)
+        and (not require_pass or (item.exit_code == 0 and not item.timed_out))
+        and (manifest is None or item.manifest == manifest)
+        and (tree is None or item.tree == tree)
     )

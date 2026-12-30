@@ -200,3 +200,79 @@ def test_top_level_requires_item_is_still_read_for_its_version_range() -> None:
     module = pr_check.parse_manifest("kanban-ops", text)
     assert module is not None
     assert module.requires == (("worktree-gate", ">=0.3.0,<1.0"),)
+
+
+def test_manifest_lint_fails_when_the_base_branch_already_raised_the_version(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    make_branch(
+        repo,
+        "card/behind",
+        {"role-guard/policy.py": "MODE = 'rw'\n"},
+        message="feat(role): change policy without bump",
+    )
+    head = git(repo, "rev-parse", "card/behind").stdout.strip()
+    (repo / "role-guard" / "plugin.yaml").write_text(_module("role-guard", "0.2.0"), encoding="utf-8")
+    git(repo, "add", "role-guard/plugin.yaml")
+    git(repo, "commit", "-qm", "chore(role): other PR raised the version")
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert _codes(violations) == ["MANIFEST_STALE"]
+    assert "role-guard" in violations[0].detail
+    assert "0.2.0" in violations[0].detail
+
+
+def test_manifest_lint_fails_when_the_version_is_lowered(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    head = make_branch(
+        repo,
+        "card/lowered",
+        {
+            "role-guard/plugin.yaml": _module("role-guard", "0.0.9"),
+            "role-guard/policy.py": "OK = True\n",
+        },
+        message="refactor(role): lower the version",
+    )
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert _codes(violations) == ["MANIFEST_STALE"]
+    assert "role-guard" in violations[0].detail
+    assert "0.0.9" in violations[0].detail
+
+
+def test_manifest_lint_recognises_a_changed_file_with_a_non_ascii_name(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    git(repo, "config", "core.quotePath", "true")
+    head = make_branch(
+        repo,
+        "card/unicode-path",
+        {"worktree-gate/café.py": "OK = True\n"},
+        message="feat(gate): add a unicode-named file",
+    )
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert _codes(violations) == ["MANIFEST_STALE"]
+    assert "worktree-gate" in violations[0].detail
+
+
+def test_manifest_lint_sees_the_source_of_a_file_moved_out_of_a_module(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    (repo / "worktree-gate" / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git(repo, "add", "worktree-gate/extra.py")
+    git(repo, "commit", "-qm", "chore(gate): add helper")
+    git(repo, "checkout", "-q", "-B", "card/moved", "main")
+    git(repo, "mv", "worktree-gate/extra.py", "extra.py")
+    git(repo, "commit", "-qm", "refactor(gate): move helper out without bump")
+    git(repo, "checkout", "-q", "main")
+    head = git(repo, "rev-parse", "card/moved").stdout.strip()
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert _codes(violations) == ["MANIFEST_STALE"]
+    assert "worktree-gate" in violations[0].detail

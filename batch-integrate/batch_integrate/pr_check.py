@@ -152,12 +152,8 @@ def lint_body(body: str, *, required_sections: Sequence[str]) -> tuple[Violation
 
 
 def _manifest_paths(repo_root: Path, ref: str) -> tuple[str, ...]:
-    listing = gitcmd.run(repo_root, "ls-tree", "-r", "--name-only", ref)
-    return tuple(
-        line.strip()
-        for line in listing.splitlines()
-        if line.strip().endswith("/" + MODULE_MANIFEST) and line.strip().count("/") == 1
-    )
+    listing = gitcmd.run(repo_root, "ls-tree", "-r", "-z", "--name-only", ref)
+    return tuple(path for path in listing.split("\0") if path.endswith("/" + MODULE_MANIFEST) and path.count("/") == 1)
 
 
 def _scan(repo_root: Path, ref: str) -> tuple[dict[str, Module], list[Violation], set[str]]:
@@ -176,25 +172,55 @@ def _scan(repo_root: Path, ref: str) -> tuple[dict[str, Module], list[Violation]
     return modules, violations, broken
 
 
-def _changed_modules(repo_root: Path, base_ref: str, head: str, known: Sequence[str]) -> tuple[str, ...]:
-    changed = gitcmd.run(repo_root, "diff", "--name-only", f"{base_ref}...{head}")
-    directories = {line.split("/", 1)[0] for line in changed.splitlines() if "/" in line}
+def _version(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in value.split("."))
+
+
+def _changed_modules(repo_root: Path, merge_base: str, head: str, known: Sequence[str]) -> tuple[str, ...]:
+    changed = gitcmd.run(repo_root, "diff", "-z", "--no-renames", "--name-only", merge_base, head)
+    directories = {path.split("/", 1)[0] for path in changed.split("\0") if "/" in path}
     return tuple(sorted(name for name in directories if name in set(known)))
 
 
 def lint_manifests(repo_root: Path, *, base_ref: str, head: str) -> tuple[Violation, ...]:
     """Stale-manifest gate between the target branch and the proposed head."""
+    merge_base = gitcmd.run(repo_root, "merge-base", base_ref, head).strip()
     head_modules, violations, broken = _scan(repo_root, head)
     base_modules, base_violations, _base_broken = _scan(repo_root, base_ref)
-    known = sorted(set(head_modules) | set(base_modules))
-    for name in _changed_modules(repo_root, base_ref, head, known):
+    merge_modules, _merge_violations, _merge_broken = _scan(repo_root, merge_base)
+    known = sorted(set(head_modules) | set(base_modules) | set(merge_modules))
+    for name in _changed_modules(repo_root, merge_base, head, known):
         proposed = head_modules.get(name)
         if proposed is None:
             continue
+        proposed_version = _version(proposed.version)
         current = base_modules.get(name)
-        if current is not None and current.version == proposed.version:
+        if current is not None:
+            current_version = _version(current.version)
+            if proposed_version < current_version:
+                violations.append(
+                    Violation(
+                        "MANIFEST_STALE",
+                        f"{name}: files changed but plugin.yaml version {proposed.version} "
+                        f"is not greater than {base_ref} {current.version}",
+                    )
+                )
+            elif proposed_version == current_version:
+                violations.append(
+                    Violation(
+                        "MANIFEST_STALE",
+                        f"{name}: files changed but plugin.yaml stayed at {proposed.version}",
+                    )
+                )
+            continue
+        previous = merge_modules.get(name)
+        if previous is not None and proposed_version <= _version(previous.version):
             violations.append(
-                Violation("MANIFEST_STALE", f"{name}: files changed but plugin.yaml stayed at {proposed.version}")
+                Violation(
+                    "MANIFEST_STALE",
+                    f"{name}: files changed but plugin.yaml version {proposed.version} "
+                    f"is not greater than merge base {previous.version}",
+                )
             )
     for name, module in sorted(head_modules.items()):
         for required, spec in module.requires:

@@ -44,6 +44,31 @@ class PosixPlatform:
         except OSError:
             return False
 
+    def lock_exclusive(self, fd: int, *, timeout: float, path: Path) -> None:
+        """Block until an exclusive lock on ``fd`` is held, or fail with LOCK_TIMEOUT."""
+        import fcntl
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ContractError("LOCK_TIMEOUT", f"timed out waiting for lock {path}") from None
+                time.sleep(LOCK_POLL_SECONDS)
+
+    def write_lock_owner(self, fd: int, text: str) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode("utf-8")[:1024])
+        os.fsync(fd)
+
+    def unlock(self, fd: int) -> None:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
     def supervise(
         self,
         command: str,
@@ -378,6 +403,33 @@ class WindowsPlatform:
         except Exception:  # noqa: BLE001 - unverifiable ACL must fail closed
             return False
 
+    def lock_exclusive(self, fd: int, *, timeout: float, path: Path) -> None:
+        """Block until an exclusive byte-range lock is held, or fail with LOCK_TIMEOUT."""
+        import msvcrt
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ContractError("LOCK_TIMEOUT", f"timed out waiting for lock {path}") from None
+                time.sleep(LOCK_POLL_SECONDS)
+
+    def write_lock_owner(self, fd: int, text: str) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode("utf-8")[:1024])
+        os.fsync(fd)
+
+    def unlock(self, fd: int) -> None:
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
     def supervise(
         self,
         command: str,
@@ -628,6 +680,18 @@ def key_permissions_ok(path: Path) -> bool:
 
 def key_permission_detail() -> str:
     return getattr(current(), "key_permission_detail", "key must be private to the current user")
+
+
+def lock_exclusive(fd: int, *, timeout: float, path: Path) -> None:
+    return current().lock_exclusive(fd, timeout=timeout, path=path)
+
+
+def write_lock_owner(fd: int, text: str) -> None:
+    return current().write_lock_owner(fd, text)
+
+
+def unlock(fd: int) -> None:
+    return current().unlock(fd)
 
 
 def supervise(
