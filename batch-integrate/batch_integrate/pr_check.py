@@ -195,26 +195,19 @@ def lint_manifests(repo_root: Path, *, base_ref: str, head: str) -> tuple[Violat
             continue
         proposed_version = _version(proposed.version)
         current = base_modules.get(name)
-        if current is not None:
-            current_version = _version(current.version)
-            if proposed_version < current_version:
-                violations.append(
-                    Violation(
-                        "MANIFEST_STALE",
-                        f"{name}: files changed but plugin.yaml version {proposed.version} "
-                        f"is not greater than {base_ref} {current.version}",
-                    )
+        refused = False
+        if current is not None and proposed_version <= _version(current.version):
+            refused = True
+            if proposed_version == _version(current.version):
+                detail = f"{name}: files changed but plugin.yaml stayed at {proposed.version}"
+            else:
+                detail = (
+                    f"{name}: files changed but plugin.yaml version {proposed.version} "
+                    f"is not greater than {base_ref} {current.version}"
                 )
-            elif proposed_version == current_version:
-                violations.append(
-                    Violation(
-                        "MANIFEST_STALE",
-                        f"{name}: files changed but plugin.yaml stayed at {proposed.version}",
-                    )
-                )
-            continue
+            violations.append(Violation("MANIFEST_STALE", detail))
         previous = merge_modules.get(name)
-        if previous is not None and proposed_version <= _version(previous.version):
+        if not refused and previous is not None and proposed_version <= _version(previous.version):
             violations.append(
                 Violation(
                     "MANIFEST_STALE",

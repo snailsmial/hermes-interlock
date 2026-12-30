@@ -93,9 +93,11 @@ def _run(args: argparse.Namespace) -> int:
         )
     else:
         lines = [f"merged {result.merged_head or '-'}", "branches " + " ".join(result.branches)]
-        lines.append(f"preset {result.preset} exit {result.exit_code}")
         if result.error:
+            lines.append(f"preset {result.preset} did not run")
             lines.append(f"error {result.error}")
+        else:
+            lines.append(f"preset {result.preset} exit {result.exit_code}")
         if result.conflict_paths:
             lines.append("conflicts " + " ".join(result.conflict_paths))
         if result.output:

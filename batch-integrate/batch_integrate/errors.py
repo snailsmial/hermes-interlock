@@ -30,7 +30,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "MANIFEST_UNKNOWN_KEY": "The manifest or overlay contains a key this build does not understand.",
     "OVERLAY_FORBIDDEN": "Repo overlay may only set command, workdir and timeout_seconds.",
     "PRESET_CONFLICT": "Preset name exists in both the host manifest and the repo overlay.",
-    "PROFILE_REQUIRED": "No profile name: pass --profile or set HERMES_PROFILE.",
+    "PROFILE_REQUIRED": "No profile name: set HERMES_PROFILE to a profile the preset names.",
     "LOCK_TIMEOUT": "Timed out waiting for the verification lock.",
     "HEAD_DRIFT": "Task head does not match the commit the receipt attests.",
     "WORKDIR_MISSING": "Preset workdir does not exist in the integration worktree.",

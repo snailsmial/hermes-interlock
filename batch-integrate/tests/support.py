@@ -174,6 +174,7 @@ def receipt_payload(
     tree: str | None = None,
     manifest: str | None = None,
     runner: str = "worker",
+    recorded_at: float = 3.0,
 ) -> dict[str, object]:
     return {
         "predicateType": PREDICATE_V2,
@@ -194,7 +195,7 @@ def receipt_payload(
             "timedOut": timed_out,
             "started": 1.0,
             "ended": 2.0,
-            "recordedAt": 3.0,
+            "recordedAt": recorded_at,
         },
     }
 

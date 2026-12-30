@@ -425,6 +425,119 @@ def test_a_signed_failure_is_listed_apart_from_passes_and_not_claimed_as_absent(
     assert "Presets covered: `lint`." in meta.body
 
 
+def test_a_newer_signed_failure_overrides_an_earlier_pass_for_the_same_task(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    material = evidence_material(board.path, repo, head)
+    passed = tmp_path / "evidence-pass"
+    failed = tmp_path / "evidence-fail"
+    write_receipt(passed, key, commit=head, task="t_card", preset="verify", recorded_at=1.0, **material)
+    write_receipt(
+        failed,
+        key,
+        commit=head,
+        task="t_card",
+        preset="verify",
+        exit_code=7,
+        recorded_at=2.0,
+        **material,
+    )
+    chain = receipt_store.collect([passed, failed], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=chain,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is True
+    assert meta.presets == ()
+    assert meta.receipts == ()
+    assert meta.failures == (("verify", 7),)
+    assert "`verify`: failed with exit 7" in meta.body
+    assert "`verify`: exit 0" not in meta.body
+
+    def never_called(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("gh must not run when a signed receipt reports a failing preset")
+
+    with pytest.raises(ContractError) as exc:
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=never_called)
+    assert exc.value.code == "EVIDENCE_FAILING"
+
+
+def test_a_newer_pass_supersedes_an_earlier_failure_for_the_same_task(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    material = evidence_material(board.path, repo, head)
+    failed = tmp_path / "evidence-fail"
+    passed = tmp_path / "evidence-pass"
+    write_receipt(
+        failed,
+        key,
+        commit=head,
+        task="t_card",
+        preset="verify",
+        exit_code=7,
+        recorded_at=1.0,
+        **material,
+    )
+    write_receipt(passed, key, commit=head, task="t_card", preset="verify", recorded_at=2.0, **material)
+    chain = receipt_store.collect([failed, passed], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=chain,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is False
+    assert meta.presets == ("verify",)
+    assert meta.receipts == (f"demo--t_card--{head[:12]}--verify.json",)
+    assert meta.failures == ()
+    assert "`verify`: exit 0" in meta.body
+    assert "failed with exit" not in meta.body
+
+
+def test_one_tasks_pass_does_not_hide_another_tasks_failure(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    material = evidence_material(board.path, repo, head)
+    evidence = tmp_path / "evidence"
+    write_receipt(evidence, key, commit=head, task="t_alpha", preset="verify", recorded_at=2.0, **material)
+    write_receipt(
+        evidence,
+        key,
+        commit=head,
+        task="t_beta",
+        preset="verify",
+        exit_code=7,
+        recorded_at=1.0,
+        **material,
+    )
+    chain = receipt_store.collect([evidence], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha", "card/beta"),
+        chain=chain,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.presets == ("verify",)
+    assert meta.receipts == (f"demo--t_alpha--{head[:12]}--verify.json",)
+    assert meta.failures == (("verify", 7),)
+    assert "`verify`: exit 0" in meta.body
+    assert "`verify`: failed with exit 7" in meta.body
+
+
 def test_receipts_for_removed_presets_and_internal_review_are_excluded(tmp_path: Path) -> None:
     board, repo = _board_and_repo(tmp_path)
     head = _head(repo)

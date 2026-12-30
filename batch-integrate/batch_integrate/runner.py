@@ -194,19 +194,19 @@ def _resolve_branches(board: BoardManifest, branches: Sequence[str]) -> None:
             raise ContractError("BRANCH_UNKNOWN", f"branch {branch!r} does not resolve to a commit")
 
 
-def _merge(worktree: Path, board: BoardManifest, branches: Sequence[str]) -> tuple[bool, tuple[str, ...], str]:
-    """Merge branches into the detached worktree; return (ok, conflicts, error)."""
+def _merge(worktree: Path, board: BoardManifest, branches: Sequence[str]) -> tuple[bool, tuple[str, ...], str, str]:
+    """Merge branches into the detached worktree; return (ok, conflicts, error, git output)."""
     for branch in branches:
-        code, _output = _git_run(worktree, *MERGE_CONFIG, "merge", "--no-ff", "--no-edit", f"refs/heads/{branch}")
+        code, output = _git_run(worktree, *MERGE_CONFIG, "merge", "--no-ff", "--no-edit", f"refs/heads/{branch}")
         if code == 0:
             continue
         paths_code, listing = gitcmd.try_run(worktree, "diff", "--name-only", "--diff-filter=U", "-z")
         conflicts = tuple(path for path in listing.split("\0") if path) if paths_code == 0 else ()
         _git_run(worktree, *MERGE_CONFIG, "merge", "--abort")
         if conflicts:
-            return False, conflicts, "MERGE_CONFLICT"
-        return False, (), "MERGE_FAILED"
-    return True, (), ""
+            return False, conflicts, "MERGE_CONFLICT", _tail(output)
+        return False, (), "MERGE_FAILED", _tail(output)
+    return True, (), "", ""
 
 
 def _run_preset(
@@ -290,7 +290,7 @@ def integrate(
     if preset.env_by_profile and not profile:
         raise ContractError(
             "PROFILE_REQUIRED",
-            f"preset {preset.name!r} declares env_by_profile; pass --profile or set HERMES_PROFILE",
+            f"preset {preset.name!r} declares env_by_profile; set HERMES_PROFILE to a profile it names",
         )
     base_code, base_output = gitcmd.try_run(board.repo_root, "rev-parse", "--verify", f"{board.base_ref}^{{commit}}")
     if base_code != 0:
@@ -317,7 +317,7 @@ def integrate(
 
         def body() -> IntegrateResult:
             nonlocal merged_head
-            ok, conflicts, error = _merge(worktree, board, branches)
+            ok, conflicts, error, merge_output = _merge(worktree, board, branches)
             if not ok:
                 return IntegrateResult(
                     exit_code=1,
@@ -326,6 +326,7 @@ def integrate(
                     temp_dir=str(temp_dir),
                     error=error,
                     conflict_paths=conflicts,
+                    output=merge_output,
                 )
             merged_head = gitcmd.run(worktree, "rev-parse", "HEAD").strip()
             exit_code, timed_out, output_text, cleanup = _run_preset(

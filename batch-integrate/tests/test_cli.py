@@ -81,6 +81,8 @@ def test_run_reports_a_conflict_with_a_non_zero_exit(tmp_path: Path, capsys: pyt
     assert code == 1
     assert "MERGE_CONFLICT" in captured.out
     assert "shared.txt" in captured.out
+    assert "preset verify exit" not in captured.out
+    assert "preset verify did not run" in captured.out
     assert git(repo, "status", "--porcelain").stdout == ""
 
 

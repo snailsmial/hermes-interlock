@@ -243,6 +243,34 @@ def test_manifest_lint_fails_when_the_version_is_lowered(tmp_path: Path) -> None
     assert "0.0.9" in violations[0].detail
 
 
+def test_manifest_lint_fails_when_the_base_branch_lowered_the_version_below_the_merge_base(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    (repo / "role-guard" / "plugin.yaml").write_text(_module("role-guard", "0.3.0"), encoding="utf-8")
+    git(repo, "add", "role-guard/plugin.yaml")
+    git(repo, "commit", "-qm", "chore(role): raise to 0.3.0")
+    make_branch(
+        repo,
+        "card/behind-lowered-base",
+        {
+            "role-guard/policy.py": "OK = True\n",
+            "role-guard/plugin.yaml": _module("role-guard", "0.2.0"),
+        },
+        message="feat(role): 0.2.0 based on 0.3.0",
+    )
+    (repo / "role-guard" / "plugin.yaml").write_text(_module("role-guard", "0.1.5"), encoding="utf-8")
+    git(repo, "add", "role-guard/plugin.yaml")
+    git(repo, "commit", "-qm", "chore(role): lower base to 0.1.5")
+    head = git(repo, "rev-parse", "card/behind-lowered-base").stdout.strip()
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert _codes(violations) == ["MANIFEST_STALE"]
+    assert "role-guard" in violations[0].detail
+
+
 def test_manifest_lint_recognises_a_changed_file_with_a_non_ascii_name(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     _seed(repo)

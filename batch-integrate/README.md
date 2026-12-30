@@ -25,7 +25,9 @@ hermes integrate run --board demo --branch card/a --branch card/b --preset verif
 `tempfile.mkdtemp(prefix="hermes-integrate-")`, the given card branches are
 merged there in order, then the preset command runs in it. The worktree is
 removed in a `finally` block, so the real checkout, the source branch tips and
-the repository index are the same before and after.
+the repository index are the same before and after. Each `--branch` names a
+local branch (resolved as `refs/heads/<name>^{commit}`); a remote-tracking name
+or raw commit SHA is refused with `BRANCH_UNKNOWN`.
 
 The run holds the same host-wide verification lock as `worktree-gate`
 (`<state_dir>/verify.lock`) and, unless the preset sets `lock_free`, a per-preset
@@ -42,8 +44,11 @@ A missing preset `workdir` is `WORKDIR_MISSING` before launch.
 A merge stops with `MERGE_CONFLICT` plus the unmerged paths and aborts inside
 the temporary worktree before removal. A merge that fails without unmerged
 paths (for example unrelated histories) is `MERGE_FAILED`; it is not reported
-as a preset failure. `git status` stays clean, no `MERGE_HEAD` survives, and
-the exit code is 1 for either.
+as a preset failure. When the merge fails the preset never runs, so the text
+output says `preset <name> did not run` (never `preset <name> exit <code>`) and
+git's own merge message is returned in `output` (text and JSON) as the cause.
+`git status` stays clean, no `MERGE_HEAD` survives, and the exit code is 1 for
+either.
 
 The run itself is not evidence - only `hermes gate verify` writes a receipt. A
 green run here is the precondition for collecting one.
@@ -66,9 +71,12 @@ The body always carries the configured H2 sections (`Summary`, `Evidence`,
 `Merge Danger` by default):
 
 * `Summary` - the commits between target and head, newest last;
-* `Evidence` - derived from receipts only. For every **verified** passing
-  receipt at `--head` it prints the preset, the exit code, the signing keyid and
-  the receipt file name, then the covered preset list;
+* `Evidence` - derived from receipts only. Matching receipts are grouped by
+  `(task, preset)` and the newest `recordedAt` decides that pair, so a rerun on
+  the same commit supersedes an earlier result while one task's pass never
+  hides another task's signed failure. For every **verified** passing receipt
+  at `--head` it prints the preset, the exit code, the signing keyid and the
+  receipt file name, then the covered preset list;
 * `Merge Danger` - the target ref, the card branches, and the files more than
   one card touched.
 
@@ -196,8 +204,13 @@ loading fails with `CONFIG_INVALID` (including malformed YAML and invalid UTF-8)
 
 Preset options `command`, `workdir`, `timeout_seconds`, `env_by_profile`,
 `cleanup_hooks`, `lock_free`, `skip_names`, `fail_fast` and `max_attempts` are
-parsed and validated, not silently dropped. Unknown manifest/preset keys fail
-with `MANIFEST_UNKNOWN_KEY`; a repo overlay (`.hermes/presets/<slug>.json` at
+parsed and validated, not silently dropped. `integrate run` runs the single
+named preset, honours `timeout_seconds`, `env_by_profile`, `cleanup_hooks`,
+`lock_free` and `max_attempts` (retrying a failing preset), and holds the host
+and per-preset locks; `skip_names` and `fail_fast` are accepted for schema
+parity with the gate but have no effect in `integrate run` because it never
+runs a preset matrix. Unknown manifest/preset keys fail with
+`MANIFEST_UNKNOWN_KEY`; a repo overlay (`.hermes/presets/<slug>.json` at
 `base_ref`, only with `allow_repo_overlay`) may only set `command`, `workdir`
 and `timeout_seconds` on presets (`OVERLAY_FORBIDDEN` otherwise) and may not
 redeclare a host preset (`PRESET_CONFLICT`). `board_slug` must match the board

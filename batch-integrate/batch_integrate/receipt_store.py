@@ -64,6 +64,7 @@ class Receipt:
     manifest: str = ""
     tree: str = ""
     timed_out: bool = False
+    recorded_at: float | None = None
 
 
 def keyid(key: bytes) -> str:
@@ -160,6 +161,8 @@ def _describe(receipt: Mapping[str, Any]) -> dict[str, Any]:
         checks = (checks,)
     builder = receipt.get("builder")
     builder = builder if isinstance(builder, Mapping) else {}
+    recorded = result.get("recordedAt", receipt.get("recorded_at"))
+    recorded_at = float(recorded) if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) else None
     return {
         "board": str(params.get("board", receipt.get("board", ""))),
         "task": str(params.get("task", receipt.get("task", ""))),
@@ -171,6 +174,7 @@ def _describe(receipt: Mapping[str, Any]) -> dict[str, Any]:
         "manifest": deps.get("manifest") if isinstance(deps.get("manifest"), str) else "",
         "tree": deps.get("tree") if isinstance(deps.get("tree"), str) else "",
         "timed_out": result.get("timedOut") is True,
+        "recorded_at": recorded_at,
     }
 
 

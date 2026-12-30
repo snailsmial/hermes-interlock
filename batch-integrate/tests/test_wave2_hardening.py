@@ -399,9 +399,50 @@ def test_unrelated_histories_report_merge_failed_and_the_preset_never_runs(
     assert result.error != "MERGE_CONFLICT"
     assert result.conflict_paths == ()
     assert fake.calls == []
+    assert "unrelated histories" in result.output.lower()
     worktree = Path(result.temp_dir) / "worktree"
     assert not (worktree / "preset-ran.txt").exists()
     git(repo, "worktree", "remove", "--force", str(worktree))
+
+
+def _unrelated_history_repo(tmp_path: Path) -> tuple[Path, Path]:
+    repo = make_repo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "--orphan", "card/orphan")
+    git(repo, "rm", "-q", "-f", "main.txt")
+    (repo / "unrelated.txt").write_text("other\n", encoding="utf-8")
+    git(repo, "add", "unrelated.txt")
+    git(repo, "commit", "-qm", "feat: unrelated root")
+    git(repo, "checkout", "-q", "main")
+    board = write_board(
+        tmp_path / "home",
+        repo,
+        presets={"verify": {"command": "touch preset-ran.txt"}},
+    )
+    return repo, board
+
+
+def test_cli_run_text_and_json_report_a_failed_merge_without_a_preset_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    _repo, board = _unrelated_history_repo(tmp_path)
+
+    code = cli.dispatch(_parse(["run", "--manifest", str(board), "--branch", "card/orphan", "--preset", "verify"]))
+    text = capsys.readouterr().out
+    assert code == 1
+    assert "MERGE_FAILED" in text
+    assert "preset verify exit" not in text
+    assert "preset verify did not run" in text
+    assert "unrelated histories" in text.lower()
+
+    json_code = cli.dispatch(
+        _parse(["run", "--manifest", str(board), "--branch", "card/orphan", "--preset", "verify", "--json"])
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert json_code == 1
+    assert payload["error"] == "MERGE_FAILED"
+    assert payload["exit_code"] == 1
+    assert "unrelated histories" in payload["output"].lower()
 
 
 def test_lock_free_preset_skips_the_shared_preset_lock_but_keeps_the_host_lock(
@@ -560,6 +601,30 @@ def test_cli_bad_inputs_return_exit_two_without_tracebacks(
     with pytest.raises(ContractError) as tmp_root:
         runner.integrate(board_model, ["card/input"], "verify", settings=settings)
     assert tmp_root.value.code == "TMP_ROOT_INVALID"
+
+
+def test_tmp_worktree_root_expands_a_tilde_under_the_users_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home-dir"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    repo = make_repo(tmp_path / "repo")
+    make_branch(repo, "card/tilde", {"tilde.txt": "ok\n"})
+    board = manifest.load(
+        write_board(
+            tmp_path / "hermes",
+            repo,
+            presets={"verify": {"command": "true"}},
+        )
+    )
+    settings = config.Settings(tmp_worktree_root="~/integrate-tmp", state_dir=tmp_path / "state")
+
+    result = runner.integrate(board, ["card/tilde"], "verify", settings=settings)
+
+    assert result.exit_code == 0
+    assert Path(result.temp_dir).parent == home / "integrate-tmp"
 
 
 def test_utf8_bom_body_does_not_produce_a_false_missing_section(

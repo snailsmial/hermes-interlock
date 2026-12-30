@@ -251,6 +251,12 @@ def _summary(records: Sequence[tuple[str, str]]) -> list[str]:
     return lines
 
 
+def _receipt_priority(receipt: Receipt) -> tuple[float, str]:
+    """Newest receipt first, matching ``hermes gate review-run``; path breaks ties."""
+    stamp = receipt.recorded_at if receipt.recorded_at is not None else float("-inf")
+    return (-stamp, str(receipt.path))
+
+
 def _evidence(
     head: str,
     verified: Sequence[Receipt],
@@ -315,7 +321,7 @@ def build(
     expected_manifest = "sha256:" + hashlib.sha256(board.path.read_bytes()).hexdigest()
     expected_tree = _git(board.repo_root, "rev-parse", f"{head}^{{tree}}").strip()
     verified: list[Receipt] = []
-    candidates: list[Receipt] = []
+    candidates: dict[tuple[str, str], list[Receipt]] = {}
     ignored: list[Receipt] = []
     for item in chain:
         if item.commit != head or item.board != board.slug or item.preset == REVIEW_PRESET:
@@ -332,13 +338,16 @@ def build(
         if item.tree != expected_tree:
             ignored.append(replace(item, verified=False, error="EVIDENCE_TREE_MISMATCH"))
             continue
-        candidates.append(item)
-        if item.exit_code == 0 and not item.timed_out:
-            verified.append(item)
+        candidates.setdefault((item.task, item.preset), []).append(item)
+    failing: list[Receipt] = []
+    for key in sorted(candidates):
+        newest = min(candidates[key], key=_receipt_priority)
+        if newest.exit_code == 0 and not newest.timed_out:
+            verified.append(newest)
+        else:
+            failing.append(newest)
     passing_presets = {item.preset for item in verified}
-    failures = tuple(
-        item for item in candidates if item.preset not in passing_presets and (item.exit_code != 0 or item.timed_out)
-    )
+    failures = tuple(failing)
     presets = tuple(sorted(passing_presets))
     cited = tuple(sorted(item.path.name for item in verified))
     sections = required_sections(board, settings)
