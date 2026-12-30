@@ -264,8 +264,8 @@ def test_cli_preview_writes_nothing_and_shows_files_contents_and_commands(tmp_pa
     assert "main" in out
     assert "next steps" in out
     assert "hermes gate keygen" in out
-    repo = host_setup.source_repo()
-    assert f"hermes plugins install --no-enable {repo}/role-guard" in out
+    assert "hermes plugins install --no-enable snailsmial/hermes-interlock#worktree-gate" in out
+    assert "hermes plugins install --no-enable snailsmial/hermes-interlock#role-guard" in out
     assert out.strip().splitlines()[-1].strip() == "hermes plugins enable role-guard"
 
 
@@ -627,3 +627,44 @@ def test_cli_validates_roles_before_preflight(tmp_path, monkeypatch, capsys):
     assert "juggler" in err
     assert out == ""
     assert _snapshot(root) == {}
+
+
+def test_next_step_lines_name_the_real_repository_and_match_the_readme():
+    lines = host_setup.next_step_lines()
+    assert lines == (
+        "hermes plugins install --no-enable snailsmial/hermes-interlock#worktree-gate",
+        "hermes plugins install --no-enable snailsmial/hermes-interlock#role-guard",
+        "hermes plugins enable worktree-gate",
+        "hermes gate keygen",
+        "hermes plugins enable role-guard",
+    )
+
+
+def test_read_config_mappings_accepts_custom_role_names():
+    mappings, operators = host_setup.read_config_mappings(
+        "roles:\n  tinkerer:\n    profiles: [shop]\n    mode: rw\noperator_profiles: [ops]\n"
+    )
+    assert mappings == {"tinkerer": ("shop",)}
+    assert operators == ("ops",)
+
+
+def test_cli_check_reports_utf16_config_not_ready_without_traceback(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_bytes(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\n".encode("utf-16")
+    )
+    code = plugin.main(["init", "--check", "--hermes-root", str(root), "--project", str(project)])
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "not ready:" in out
+    assert "cannot read" in out
+    assert "result: not ready" in out
+    assert "UnicodeDecodeError" not in err
+    assert "Traceback" not in out

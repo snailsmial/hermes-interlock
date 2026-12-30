@@ -69,6 +69,8 @@ from .git_output import decode_output
 from .worktrees import validate_task
 
 LOGGER = logging.getLogger("worktree_gate.preverify")
+#: Settings this module reads from the host's plugin config (``ctx.get_config``).
+HOST_CONFIG_KEYS = ("enforce",)
 
 #: Exactly the keys the host passes to a ``pre_verify`` hook.
 PAYLOAD_KEYS = (

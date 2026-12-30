@@ -1,4 +1,8 @@
-from worktree_gate import config
+import sys
+from pathlib import Path
+
+import yaml
+from worktree_gate import config, preverify
 
 
 def test_state_dir_precedence(tmp_path):
@@ -36,3 +40,24 @@ def test_load_settings_reads_shared_and_legacy_key(tmp_path):
     assert settings.state_dir == tmp_path / "shared"
     assert settings.cmd_timeout_seconds == 120
     assert settings.evidence_key_file == "/tmp/k"
+
+
+def test_plugin_manifest_declares_only_settings_the_module_reads_through_host_config():
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8"))
+    declared = set(manifest.get("config_schema") or {})
+    assert declared == set(preverify.HOST_CONFIG_KEYS) == {"enforce"}
+
+
+def test_hermes_root_uses_windows_localappdata_without_hermes_home(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", "/srv/LocalAppData")
+    assert config.hermes_root() == Path("/srv/LocalAppData/hermes")
+
+
+def test_hermes_root_windows_fallback_without_localappdata(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: Path("/home/alice"))
+    assert config.hermes_root() == Path("/home/alice/AppData/Local/hermes")

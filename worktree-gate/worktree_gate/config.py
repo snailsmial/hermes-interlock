@@ -8,6 +8,7 @@ Everything here resolves to one host-wide directory instead.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,9 +18,18 @@ SHARED_CONFIG_NAME = "worktree-gate.yaml"
 STATE_DIR_NAME = "worktree-gate"
 
 
+def _default_hermes_home() -> Path:
+    if sys.platform == "win32":
+        base = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if base:
+            return Path(base).expanduser() / "hermes"
+        return Path.home() / "AppData" / "Local" / "hermes"
+    return Path.home() / ".hermes"
+
+
 def hermes_root(home: str | None = None) -> Path:
     """``HERMES_HOME`` with a trailing ``/profiles/<name>`` removed."""
-    raw = home or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    raw = home or os.environ.get("HERMES_HOME") or str(_default_hermes_home())
     path = Path(raw).expanduser()
     parts = path.parts
     if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1] not in ("", ".", ".."):

@@ -21,12 +21,22 @@ Two hard rules govern everything here:
 | `hermes flow observe [--db PATH] [--state PATH] [--stall-seconds N]` | reports stalled cards, once per transition |
 | `hermes flow init [--roles …] [--map ROLE=PROFILE]… [--operator PROFILE]… [--apply] [--check] [--hermes-root PATH] [--project PATH] [--base-branch NAME] [--verify-command CMD]` | guided host setup: preview files and role-guard.yaml by default, write with `--apply`, report readiness with `--check` |
 
-The board path resolves as `--db` > `HERMES_KANBAN_DB` >
-`<hermes_root>/kanban/boards/<HERMES_KANBAN_BOARD>/kanban.db` > `<hermes_root>/kanban.db`.
+The board path resolves in the same order as the host: `--db` >
+`HERMES_KANBAN_DB` > `HERMES_KANBAN_BOARD` > the slug in
+`<kanban_home>/kanban/current` (only while that named board exists and is not
+archived) > the root `<kanban_home>/kanban.db`. `<kanban_home>` is
+`HERMES_KANBAN_HOME` when set, otherwise `<hermes_root>`; `<hermes_root>` is
+`HERMES_HOME` with a trailing `/profiles/<name>` removed, or the host default
+(`%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` elsewhere). Named boards live
+at `<kanban_home>/kanban/boards/<slug>/kanban.db`; `HERMES_KANBAN_BOARD=default`
+selects the root DB. Slugs are lowercased and accept the host grammar
+(1–64 lowercase alphanumerics, hyphens, underscores; so `PROJ` -> `proj` and
+`my_board` stays `my_board`).
+
 A missing default board (or an empty database without a `tasks` table) is not an
 error: `stats` and `observe` print a single `no board` line and exit 0. When
-`HERMES_KANBAN_BOARD` names a board and its board-scoped DB is absent (and no
-`--db`/`HERMES_KANBAN_DB` override was given), they print
+`HERMES_KANBAN_BOARD` names a non-default board and its board-scoped DB is absent
+(and no `--db`/`HERMES_KANBAN_DB` override was given), they print
 `error: board database missing: <path>` and exit 1, so a cron observer fails
 loudly instead of staying silent. A
 corrupt/non-SQLite/locked board prints `unreadable board` and exits 1, and schema
@@ -35,14 +45,23 @@ exits 1 — failing closed instead of going blind silently.
 
 ### Stall semantics
 
-A card is stalled when it is `running` and
-`COALESCE(last_heartbeat_at, started_at, created_at)` is older than
-`--stall-seconds` (default 900). Reports are deduplicated in a state file
+A card is stalled when it is `running` and the later of its current run's start
+and heartbeat (from `task_runs`, joined on `current_run_id`; the task's own
+heartbeat/start are only a fallback when no current run row exists) is older
+than `--stall-seconds` (default 900); a card claimed again in a new run is
+therefore not stalled by the previous run's old heartbeat. Time columns may be
+epoch numbers or ISO-8601 strings; values the host accepts are converted, and
+an unparseable value falls back to the next available column instead of stopping
+the report. Reports are deduplicated in a state file
 (`<hermes_root>/kanban-ops/observed.json` unless `--state` is given), keyed by
-task plus a transition signature of `status|started_at|current_run_id`.
+the resolved board path plus task plus a transition signature of
+`status|started_at|current_run_id` (state `version: 2`). An unreadable or
+invalid-UTF-8 state file is overwritten instead of raising on every poll.
 
 - One report per transition: polling every five minutes prints the stall once and
   then counts it under `already reported`.
+- Boards keep independent records in one state file, so alternating boards do
+  not re-report unchanged stalls or print a false `cleared:` for each other.
 - A reclaim or restart changes the signature, so the new stall is reported again.
 - A card that leaves `running` has its state dropped, so a later stall is new.
 - The state file is only rewritten when its content would change.
@@ -74,7 +93,11 @@ enable commands (with enabling `role-guard` last).
    a second `--apply` changes nothing and operator edits survive.
 5. **Readiness check:** `--check` reports ready / not ready with a reason per
    item (platform, hermes, git, gh, role-guard.yaml, profiles) and exits 1
-   while any blocking item is not ready.
+   while any blocking item is not ready. It parses `role-guard.yaml` with the
+   real YAML parser (PyYAML is a declared dependency) and validates the same
+   modes, role keys, `unmapped_profile_policy`, `role_overrides`, duplicate keys
+   and custom role names that `role-guard` validates; any unparseable or
+   non-UTF-8 file (including UTF-16) is reported not ready instead of raising.
 
 `hermes flow init` writes exactly these files and nothing else:
 

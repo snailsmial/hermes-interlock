@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,8 @@ from .errors import ContractError
 
 SHARED_CONFIG_NAME = "batch-integrate.yaml"
 STATE_DIR_NAME = "worktree-gate"
+#: Settings this module reads from the host's plugin config (``ctx.get_config``).
+HOST_CONFIG_KEYS: tuple[str, ...] = ()
 BOARDS_SUBDIR = ("kanban", "boards")
 DEFAULT_REQUIRED_SECTIONS = ("Summary", "Evidence", "Merge Danger")
 DEFAULT_TITLE_MAX_LENGTH = 100
@@ -25,9 +28,18 @@ DEFAULT_PR_LABEL = "ai-bot"
 BOARD_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
+def _default_hermes_home() -> Path:
+    if sys.platform == "win32":
+        base = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if base:
+            return Path(base).expanduser() / "hermes"
+        return Path.home() / "AppData" / "Local" / "hermes"
+    return Path.home() / ".hermes"
+
+
 def hermes_root(home: str | None = None) -> Path:
     """``HERMES_HOME`` with a trailing ``/profiles/<name>`` removed."""
-    raw = home or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    raw = home or os.environ.get("HERMES_HOME") or str(_default_hermes_home())
     path = Path(raw).expanduser()
     parts = path.parts
     if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1] not in ("", ".", ".."):

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/snailb/hermes-interlock/worktree-gate/schema/orchestration.v2.schema.json",
+  "$id": "https://github.com/snailsmial/hermes-interlock/worktree-gate/schema/orchestration.v2.schema.json",
   "title": "orchestration.json v2",
   "description": "Host-owned board manifest. A v1 file is normalized to this shape in memory; migration is a separate, explicit command.",
   "type": "object",

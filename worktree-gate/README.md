@@ -124,6 +124,17 @@ root, and the store that judges workers must not be writable by them. Under it:
 `verify.lock`, `locks/`, `receipts/`, `receipt.key`, `attestations/`,
 `harvest.log`.
 
+## Configuration
+
+`enforce` is the only setting declared in the host plugin `config_schema`; when
+set through the host plugin configuration it takes precedence, otherwise
+`<hermes_root>/worktree-gate.yaml` supplies it. Every other setting
+(`state_dir`, `lock_timeout_seconds`, `cmd_timeout_seconds`, `allow_repo_overlay`,
+`evidence_key_file`, `extra_safe_env`, `tty_approval_timeout_seconds`) is read
+only from `<hermes_root>/worktree-gate.yaml`; the defaults match the CLI
+documentation above. They are deliberately not declared in `config_schema`, so
+the host settings UI cannot show a key that has no effect.
+
 ## Overlay trust boundary
 
 A repo overlay can only set `command`, `workdir` (relative, no `..`) and
