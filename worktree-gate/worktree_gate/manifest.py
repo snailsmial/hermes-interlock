@@ -322,13 +322,12 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", spec],
         capture_output=True,
-        text=True,
         check=False,
     )
     if proc.returncode != 0:
         return None
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(proc.stdout.decode("utf-8"))
     except ValueError as exc:
         raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {exc}") from exc
     _require(isinstance(data, Mapping), "MANIFEST_INVALID", f"overlay {spec}: not an object")

@@ -73,6 +73,7 @@ from typing import Any
 
 from . import _platform, config, evidence, harvest, manifest, verify, worktrees
 from .errors import ContractError
+from .git_output import decode_output
 
 BOARDS_SUBDIR = ("kanban", "boards")
 
@@ -585,15 +586,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def _git_field(repo_root: Path, rev: str) -> str:
-    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", rev], capture_output=True, text=True, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", rev], capture_output=True, check=False)
+    return decode_output(proc, code="WORKTREE_INTERRUPTED").stdout.strip() if proc.returncode == 0 else ""
 
 
 def _git_dirty(repo_root: Path) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, text=True, check=False
-    )
-    return proc.returncode != 0 or bool(proc.stdout.strip())
+    proc = subprocess.run(["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, check=False)
+    return proc.returncode != 0 or bool(decode_output(proc, code="WORKTREE_INTERRUPTED").stdout.strip())
 
 
 def _resolve_task(arg_task: str | None) -> str:

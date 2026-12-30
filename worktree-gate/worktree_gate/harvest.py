@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ContractError
+from .git_output import decode_output
 
 ATTESTATION_DIRNAME = "attestations"
 LOG_NAME = "harvest.log"
@@ -99,8 +100,9 @@ def write_attestation(state_dir: Path, board: str, task: str, record: Mapping[st
     return target
 
 
-def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False)
+def _git(repo_root: Path, *args: str, code: str = "REF_UNRESOLVED") -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, check=False)
+    return decode_output(proc, code=code)
 
 
 def _oneline(text: str) -> str:
@@ -150,7 +152,7 @@ def attested_commit(record: Mapping[str, Any], *, board: str, task: str, path: P
 
 def resolve_commit(repo_root: Path, value: str) -> str:
     """The commit id in this repository, or a contract error naming the value."""
-    proc = _git(repo_root, "rev-parse", "--verify", "--quiet", f"{value}^{{commit}}")
+    proc = _git(repo_root, "rev-parse", "--verify", "--quiet", f"{value}^{{commit}}", code="ATTESTATION_INVALID")
     sha = proc.stdout.strip()
     if proc.returncode != 0 or not sha:
         raise ContractError(

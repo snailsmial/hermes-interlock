@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -237,3 +239,110 @@ def test_open_pull_request_refuses_without_a_head_branch_at_the_attested_commit(
     with pytest.raises(ContractError) as wrong:
         pr_metadata.open_pull_request(meta, head_ref="card/beta", repo_root=repo, runner=never_called)
     assert wrong.value.code == "HEAD_DRIFT"
+
+
+@pytest.mark.parametrize("legacy_encoding", [False, True])
+def test_unicode_git_output_metadata_preserves_commit_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_encoding: bool
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    subject = "feat: thêm 日本語 “x”"
+    head = make_branch(repo, "card/unicode", {"unicode.txt": "fixture"}, message=subject)
+    path = write_board(tmp_path / "home", repo, presets={"verify": {"command": "true"}})
+    board = board_manifest.load(path)
+    if legacy_encoding:
+        # platform: emulate the Windows ANSI subprocess default on every CI OS.
+        monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252")
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/unicode",),
+        chain=(),
+        settings=_settings(tmp_path),
+    )
+    assert meta.title == subject
+    assert subject in meta.body
+
+    def local_gh(_args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write('Góp ý 日本語'.encode('utf-8'))"],
+            **kwargs,
+        )
+
+    result = pr_metadata.open_pull_request(meta, head_ref="card/unicode", repo_root=repo, runner=local_gh)
+    assert result.stdout == "Góp ý 日本語"
+
+
+def test_unicode_git_output_overrides_legacy_log_encoding(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    subject = "feat: café"
+    head = make_branch(repo, "card/unicode", {"unicode.txt": "fixture"}, message=subject)
+    git(repo, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+    path = write_board(tmp_path / "home", repo, presets={"verify": {"command": "true"}})
+    board = board_manifest.load(path)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/unicode",),
+        chain=(),
+        settings=_settings(tmp_path),
+    )
+    assert meta.title == subject
+    assert subject in meta.body
+    assert git(repo, "config", "i18n.logOutputEncoding").stdout.strip() == "ISO-8859-1"
+
+
+def test_unicode_git_output_legacy_commit_without_encoding_fails_closed(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    parent = _head(repo, "main")
+    tree = git(repo, "rev-parse", f"{parent}^{{tree}}").stdout.strip()
+    raw = (
+        f"tree {tree}\nparent {parent}\nauthor Test <test@example.invalid> 1700000000 +0000\n"
+        "committer Test <test@example.invalid> 1700000000 +0000\n\n"
+    ).encode("ascii") + b"feat: caf\xe9\n"
+    created = (
+        subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw,
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+    with pytest.raises(ContractError) as exc:
+        pr_metadata.derive_title(board, head=created)
+    assert exc.value.code == "GIT_FAILED"
+    assert "UTF-8" in exc.value.detail
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_unicode_git_output_gh_diagnostics_are_lossy(tmp_path: Path, exit_code: int) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    meta = pr_metadata.build(board, head=_head(repo), branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+    calls = []
+
+    def local_gh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(args)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'url\\xe9'); "
+                f"sys.stderr.buffer.write(b'err\\xe9'); sys.exit({exit_code})",
+            ],
+            **kwargs,
+        )
+
+    if exit_code:
+        with pytest.raises(ContractError) as exc:
+            pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=local_gh)
+        assert exc.value.code == "GH_FAILED"
+        assert exc.value.detail == "err\ufffd"
+    else:
+        result = pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=local_gh)
+        assert result.stdout == "url\ufffd"
+        assert result.stderr == "err\ufffd"
+    assert len(calls) == 1

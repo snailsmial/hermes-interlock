@@ -18,18 +18,38 @@ def _env() -> dict[str, str]:
     return child
 
 
+def diagnostic_text(data: bytes | str | None) -> str:
+    """Decode diagnostic bytes without creating a failure after a side effect."""
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data or ""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def decode_output(
+    proc: subprocess.CompletedProcess[bytes], *, diagnostic_stdout: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """Decode structured stdout strictly; never let diagnostics hide the exit code."""
+    try:
+        stdout = (
+            diagnostic_text(proc.stdout)
+            if diagnostic_stdout
+            else proc.stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        )
+    except UnicodeDecodeError as exc:
+        raise ContractError("GIT_FAILED", "git stdout is not valid UTF-8") from exc
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, diagnostic_text(proc.stderr))
+
+
 def try_run(root: Path, *args: str) -> tuple[int, str]:
     """``(exit code, stdout)`` for a read-only git command; stderr is folded into stdout."""
     proc = subprocess.run(
         ["git", "-C", str(root), *args],
         capture_output=True,
-        text=True,
         check=False,
         env=_env(),
     )
     if proc.returncode != 0:
-        return proc.returncode, proc.stderr.strip()
-    return 0, proc.stdout
+        return proc.returncode, diagnostic_text(proc.stderr).strip()
+    return 0, decode_output(proc).stdout
 
 
 def run(root: Path, *args: str) -> str:

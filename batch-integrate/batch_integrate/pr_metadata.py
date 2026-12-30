@@ -91,13 +91,21 @@ def open_pull_request(
         if draft:
             arguments.append("--draft")
         try:
-            proc = command(arguments, cwd=str(repo_root or Path.cwd()), capture_output=True, text=True, check=False)
+            proc = command(
+                arguments,
+                cwd=str(repo_root or Path.cwd()),
+                capture_output=True,
+                check=False,
+            )
         except FileNotFoundError as exc:
             raise ContractError("GH_FAILED", "gh CLI is not installed or not on PATH") from exc
-        if getattr(proc, "returncode", 0) != 0:
-            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
-            raise ContractError("GH_FAILED", detail or f"exit {proc.returncode}")
-        return proc
+        stdout = gitcmd.diagnostic_text(getattr(proc, "stdout", None))
+        stderr = gitcmd.diagnostic_text(getattr(proc, "stderr", None))
+        returncode = getattr(proc, "returncode", 0)
+        if returncode != 0:
+            detail = (stderr or stdout).strip()
+            raise ContractError("GH_FAILED", detail or f"exit {returncode}")
+        return subprocess.CompletedProcess(getattr(proc, "args", arguments), returncode, stdout, stderr)
     finally:
         Path(handle.name).unlink(missing_ok=True)
 
@@ -130,7 +138,9 @@ def required_sections(board: BoardManifest | None, settings: config.Settings) ->
 
 def _commits(board: BoardManifest, head: str) -> tuple[tuple[str, str], ...]:
     target = target_ref(board)
-    raw = _git(board.repo_root, "log", "--no-merges", "--reverse", "--format=%H%x1f%s", f"{target}..{head}")
+    raw = _git(
+        board.repo_root, "log", "--encoding=UTF-8", "--no-merges", "--reverse", "--format=%H%x1f%s", f"{target}..{head}"
+    )
     records: list[tuple[str, str]] = []
     for line in raw.splitlines():
         if "\x1f" not in line:

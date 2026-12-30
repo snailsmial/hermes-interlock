@@ -65,6 +65,7 @@ from typing import Any
 
 from . import config, evidence, manifest
 from .errors import ContractError
+from .git_output import decode_output
 from .worktrees import validate_task
 
 LOGGER = logging.getLogger("worktree_gate.preverify")
@@ -369,32 +370,24 @@ def _task_workspace(db: Path, task: str) -> str:
     return str(row[0] or "").strip()
 
 
-def _git_head(repo: Path) -> str:
+def _git_probe(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
+            ["git", "-C", str(repo), *args], capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+        return decode_output(proc, code="WORKTREE_INTERRUPTED")
+    except (OSError, subprocess.SubprocessError, ContractError) as exc:
         raise _Unavailable(f"{repo}: {exc}") from exc
+
+
+def _git_head(repo: Path) -> str:
+    proc = _git_probe(repo, "rev-parse", "HEAD")
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def _git_dirty(repo: Path) -> bool:
     """Whether the worktree holds edits HEAD does not (tracked or untracked)."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _Unavailable(f"{repo}: {exc}") from exc
+    proc = _git_probe(repo, "status", "--porcelain")
     if proc.returncode != 0:
         raise _Unavailable(f"{repo}: cannot read git status")
     return bool(proc.stdout.strip())

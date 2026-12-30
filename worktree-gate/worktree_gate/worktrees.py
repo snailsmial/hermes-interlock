@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import _platform
 from .errors import ContractError
+from .git_output import decode_output
 from .manifest import TASK_ID
 
 
@@ -52,12 +53,21 @@ def _oneline(text: str) -> str:
     return " ".join(str(text).split()) or "no output"
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    diagnostic_stdout = args[:2] in {
+        ("worktree", "add"),
+        ("worktree", "remove"),
+        ("worktree", "prune"),
+        ("worktree", "repair"),
+        ("branch", "-D"),
+    }
+    return decode_output(proc, code="WORKTREE_INTERRUPTED", diagnostic_stdout=diagnostic_stdout)
 
 
-def _git_dir(git_dir: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "--git-dir", str(git_dir), *args], capture_output=True, text=True, check=False)
+def _git_dir(git_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(["git", "--git-dir", str(git_dir), *args], capture_output=True, check=False)
+    return decode_output(proc, code="WORKTREE_INTERRUPTED")
 
 
 def _fail(code: str, what: str, proc: subprocess.CompletedProcess) -> ContractError:
