@@ -713,3 +713,33 @@ def test_allowed_tools_opens_write_like_mcp_with_generic_argument(host):
         pol.evaluate("mcp__slack__send_message", {"to": protected, "text": "hi"}, "orchestrator").code
         == "CONTROL_WRITE"
     )
+
+
+# ------------------------------------------------------------------- round 4
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_unknown_mcp_read_of_receipt_key_is_blocked(host, profile):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    key = str(root / "worktree-gate" / "receipt.key")
+    assert pol.evaluate("mcp__fs__file_read", {"path": key}, profile).code == "READ_BLOCKED"
+
+
+def test_unknown_mcp_write_to_contract_file_is_denied_for_builder_and_operator(host):
+    root, ws, _env = host
+    (ws / "src").mkdir()
+    pol = make_role_policy(host)
+    protected = str(root / "role-guard.yaml")
+    for profile in ("default", "builder"):
+        assert pol.evaluate("mcp__fs__overwrite_file", {"path": protected}, profile).code == "CONTROL_WRITE", profile
+        relative = pol.evaluate("mcp__fs__overwrite_file", {"path": "role-guard.yaml", "workdir": str(root)}, profile)
+        assert relative.code == "CONTROL_WRITE", profile
+    assert pol.evaluate("mcp__fs__overwrite_file", {"path": str(ws / "src" / "app.py")}, "builder").allowed
+    for rel in ("config.yaml", "SOUL.md"):
+        code = pol.evaluate("mcp__fs__overwrite_file", {"path": str(root / rel)}, "builder").code
+        assert code == "CONTROL_WRITE", rel
+
+
+def test_unknown_mcp_tool_with_workspace_path_is_allowed_for_builder(host):
+    _root, ws, _env = host
+    pol = make_role_policy(host)
+    assert pol.evaluate("mcp__fs__some_unknown_tool", {"path": str(ws / "src" / "app.py")}, "builder").allowed

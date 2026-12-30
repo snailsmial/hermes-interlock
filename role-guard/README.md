@@ -94,8 +94,15 @@ even for operators and reviewers), shell-like suffixes run the shell checks
 suffixes run the path-read checks. A suffix counts as read-like only when its
 **first** word is a read word and no word is a write or action word; anything
 else (`archive_list`, `drop_view`) falls through to `UNKNOWN_TOOL` for
-restricted roles and can be opened with `allowed_tools`. Path-like arguments are
-collected recursively from any depth (`path`, `old_path`, `new_path`,
+restricted roles and can be opened with `allowed_tools`. An unrecognised MCP
+suffix is still checked path by path before any role fallthrough for every
+profile: each path-like argument (resolved with the call's `workdir`) is tested
+against `protected_read_patterns` (`READ_BLOCKED`), `always_control_patterns`
+(`CONTROL_WRITE`), `protected_control_code_patterns` (`CONTROL_CODE`) and, for
+non-operator roles, `worker_control_patterns` (`CONTROL_WRITE`), so
+`mcp__fs__file_read` on the receipt key is `READ_BLOCKED` and
+`mcp__fs__overwrite_file` on `role-guard.yaml` is `CONTROL_WRITE`. Path-like
+arguments are collected recursively from any depth (`path`, `old_path`, `new_path`,
 `target_file`, `uri` including `file://`, list/mapping containers). For
 restricted roles, a write-like MCP tool with no recognised target path is denied
 `UNKNOWN_WRITE_TARGET` unless `allowed_tools` lists it; an `allowed_tools`

@@ -1515,10 +1515,28 @@ class Policy:
             if hit:
                 return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
 
-        if tool_name in READ_TOOLS or kind == "read":
+        if tool_name in READ_TOOLS or kind in ("read", "mcp"):
+            workdir_raw = _workdir_arg(args)
+            base = self._canonical_path(workdir_raw) if workdir_raw else None
             for raw in _path_args(args):
-                if self._match(self._read, self._canonical_path(raw)):
+                path = self._canonical_path(raw, base=base)
+                if self._match(self._read, path):
                     return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
+                if kind != "mcp":
+                    continue
+                # An MCP tool whose suffix is not recognised gets no write kind,
+                # so every path-like argument still has to face the tier-1
+                # contract checks instead of skipping them on the fallthrough.
+                hit = self._control_hit(path, self._always)
+                if hit:
+                    return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
+                hit = self._control_hit(path, self._code)
+                if hit:
+                    return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
+                if role is not None:
+                    hit = self._control_hit(path, self._worker)
+                    if hit:
+                        return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
 
         if shell_call:
             shell_hit = self._shell_key_read(command, args)
