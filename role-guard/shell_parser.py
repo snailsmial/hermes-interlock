@@ -42,15 +42,24 @@ def strip_comments(text: str) -> str:
     """Drop ``#`` comments, keeping ``#`` inside quotes and mid-word ``#``."""
     out: list[str] = []
     quote = ""
+    quote_escapes = False
     word_start = True
+    dollar_run = 0
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         if quote:
             out.append(ch)
+            if quote_escapes and ch == "\\" and i + 1 < n:
+                # upstream: inside `"..."` and `$'...'` a backslash escapes the
+                # next character, so an escaped quote does not close the string
+                out.append(text[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
+                quote_escapes = False
             i += 1
             continue
         if ch == "\\":
@@ -70,11 +79,16 @@ def strip_comments(text: str) -> str:
             else:
                 i += 1
             word_start = False
+            dollar_run = 0
             continue
         if ch in "\"'":
             quote = ch
+            # upstream: `$'...'` is ANSI-C quoting, where `\` escapes the next
+            # character; `$$` is the shell PID, so a quote after it is a plain one
+            quote_escapes = ch == '"' or (ch == "'" and dollar_run % 2 == 1)
             out.append(ch)
             word_start = False
+            dollar_run = 0
             i += 1
             continue
         if ch == "#" and word_start:
@@ -83,6 +97,7 @@ def strip_comments(text: str) -> str:
             continue
         out.append(ch)
         word_start = ch in _WORD_START_SEPARATORS
+        dollar_run = dollar_run + 1 if ch == "$" else 0
         i += 1
     return "".join(out)
 
@@ -99,21 +114,31 @@ def segments(text: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     quote = ""
+    quote_escapes = False
     escaped = False
     redirect_before = False
+    dollar_run = 0
     i = 0
     while i < len(clean):
         ch = clean[i]
         if quote:
             buf.append(ch)
+            if quote_escapes and ch == "\\" and i + 1 < len(clean):
+                # upstream: inside `"..."` and `$'...'` a backslash escapes the
+                # next character, so an escaped quote does not close the string
+                buf.append(clean[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
+                quote_escapes = False
             i += 1
             continue
         if escaped:
             buf.append(ch)
             escaped = False
             redirect_before = False
+            dollar_run = 0
             i += 1
             continue
         if ch == "\\":
@@ -125,18 +150,24 @@ def segments(text: str) -> list[str]:
             buf.append(ch)
             escaped = True
             redirect_before = False
+            dollar_run = 0
             i += 1
             continue
         if ch in "\"'":
             quote = ch
+            # upstream: `$'...'` is ANSI-C quoting, where `\` escapes the next
+            # character; `$$` is the shell PID, so a quote after it is a plain one
+            quote_escapes = ch == '"' or (ch == "'" and dollar_run % 2 == 1)
             buf.append(ch)
             redirect_before = False
+            dollar_run = 0
             i += 1
             continue
         if ch in "\n;|":
             parts.append("".join(buf))
             buf = []
             redirect_before = False
+            dollar_run = 0
             i += 1
             continue
         if ch == "&":
@@ -147,10 +178,12 @@ def segments(text: str) -> list[str]:
             else:
                 buf.append(ch)
             redirect_before = False
+            dollar_run = 0
             i += 1
             continue
         redirect_before = ch in "<>"
         buf.append(ch)
+        dollar_run = dollar_run + 1 if ch == "$" else 0
         i += 1
     parts.append("".join(buf))
     return [p.strip() for p in parts if p.strip()]

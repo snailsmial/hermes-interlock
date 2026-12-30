@@ -91,6 +91,25 @@ def test_hash_after_escaped_character_is_not_a_comment():
     assert strip_comments("echo a \\\n# note") == "echo a \\\n"
 
 
+def test_escaped_quotes_inside_strings_do_not_hide_the_next_command():
+    """A backslash-quote pair inside `"..."` or `$'...'` stays inside the string."""
+    assert segments('git commit -m "fix \\"foo\\"" && git push') == [
+        'git commit -m "fix \\"foo\\""',
+        "git push",
+    ]
+    assert segments('git commit -m "fix \\"foo\\" bar" && git push') == [
+        'git commit -m "fix \\"foo\\" bar"',
+        "git push",
+    ]
+    assert segments('echo "a\\\\" ; git push') == ['echo "a\\\\"', "git push"]
+    assert segments("echo 'a\\' ; git push") == ["echo 'a\\'", "git push"]
+    assert segments("echo $'a\\'b\\'c' ; git push") == ["echo $'a\\'b\\'c'", "git push"]
+    assert segments("echo $$'a\\' ; git push") == ["echo $$'a\\'", "git push"]
+    assert segments('echo "a\\" #"; git push') == ['echo "a\\" #"', "git push"]
+    assert segments('echo "a \\"; b\\" c"') == ['echo "a \\"; b\\" c"']
+    assert strip_comments('echo "a\\" #"; git push') == 'echo "a\\" #"; git push'
+
+
 def test_null_sinks_are_not_writes():
     assert redirect_targets("pytest -q >/dev/null 2>/dev/null") == []
 

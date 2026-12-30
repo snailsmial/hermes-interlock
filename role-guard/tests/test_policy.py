@@ -205,6 +205,32 @@ def test_escaped_hash_does_not_hide_reviewer_command(host):
     assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked
 
 
+def test_escaped_quotes_in_string_do_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in (
+        'git commit -m "fix \\"foo\\"" && git push',
+        'git commit -m "fix \\"foo\\" bar" && git push',
+        'echo "a\\\\" ; git push',
+        "echo 'a\\' ; git push",
+        "echo $'a\\'b\\'c' ; git push",
+        "echo $$'a\\' ; git push",
+        'echo "a\\" #"; git push',
+    ):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_quotes_in_string_do_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = 'echo "say \\"hi\\"" ; export HERMES_KANBAN_DB=x'
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
+
+
+def test_escaped_quotes_in_string_do_not_hide_reviewer_command(host):
+    pol = make_policy(host)
+    command = 'echo "say \\"hi\\"" ; rm -rf src'
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked
+
+
 def test_gated_title(host):
     pol = make_policy(host)
     assert pol.evaluate("kanban_create", {"title": "Harvest: merge cards"}, "orchestrator").code == "TITLE_GATED"
