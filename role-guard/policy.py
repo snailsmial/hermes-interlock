@@ -315,12 +315,21 @@ def _command_arg(args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _workdir_arg(args: Mapping[str, Any]) -> str:
-    for key in ("workdir", "cwd", "working_directory"):
+_DIR_ARG_KEYS = ("workdir", "cwd", "working_directory")
+
+
+def _dir_args(args: Mapping[str, Any], keys: Sequence[str] = _DIR_ARG_KEYS) -> list[str]:
+    values: list[str] = []
+    for key in keys:
         value = args.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+        if isinstance(value, str) and value.strip() and value.strip() not in values:
+            values.append(value.strip())
+    return values
+
+
+def _workdir_arg(args: Mapping[str, Any]) -> str:
+    values = _dir_args(args)
+    return values[0] if values else ""
 
 
 def _path_args(args: Mapping[str, Any]) -> list[str]:
@@ -1191,9 +1200,36 @@ class Policy:
 
         return self._SHELL_ENV_VAR.sub(replace, token)
 
-    def _shell_key_read(self, command: str, args: Mapping[str, Any]) -> str | None:
-        raw_workdir = _workdir_arg(args)
-        workdir = self._canonical_path(raw_workdir) if raw_workdir else self._canonical_path(os.getcwd())
+    def _explicit_dir_args(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
+        """Directory arguments the tool may honour, canonicalised."""
+        if tool_name == "terminal":
+            keys: tuple[str, ...] = ("workdir",)
+        elif tool_name.startswith("mcp__"):
+            keys = _DIR_ARG_KEYS
+        else:
+            keys = ()
+        result: list[str] = []
+        for raw in _dir_args(args, keys):
+            canonical = self._canonical_path(raw)
+            if canonical and canonical not in result:
+                result.append(canonical)
+        return result
+
+    def _directory_bases(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
+        """Directory bases relative path arguments may resolve against for this tool."""
+        process = self._canonical_path(os.getcwd())
+        explicit = self._explicit_dir_args(tool_name, args)
+        # security: terminal replaces the process directory with `workdir`, while
+        # security: MCP servers may honour any given directory, so check both bases.
+        if tool_name == "terminal":
+            return explicit[:1] or ([process] if process else [])
+        bases = [process] if process else []
+        for directory in explicit:
+            if directory not in bases:
+                bases.append(directory)
+        return bases
+
+    def _shell_key_read(self, command: str, bases: Sequence[str]) -> str | None:
         for tokens in sh.commands(command, windows=_PATH is ntpath):
             index = 0
             while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
@@ -1214,9 +1250,10 @@ class Policy:
                         continue
                 if not candidate:
                     continue
-                resolved = self._canonical_path(candidate, base=workdir)
-                if resolved and self._match(self._key_read, resolved):
-                    return token
+                for base in bases:
+                    resolved = self._canonical_path(candidate, base=base)
+                    if resolved and self._match(self._key_read, resolved):
+                        return token
         return None
 
     def _protected_key_paths(self) -> tuple[str, ...]:
@@ -1410,10 +1447,20 @@ class Policy:
 
     def _write_entries(self, tool_name: str, args: Mapping[str, Any]) -> list[tuple[str, bool]]:
         """Every write path for a call, as (canonical path, recursive-delete) pairs."""
-        kind, suffix = tool_kind(tool_name)
-        workdir_raw = _workdir_arg(args)
-        base = self._canonical_path(workdir_raw) if workdir_raw else None
+        kind, _suffix = tool_kind(tool_name)
+        bases = self._directory_bases(tool_name, args)
         entries: list[tuple[str, bool]] = []
+
+        def add(path: str, recursive: bool = False) -> None:
+            if not path:
+                return
+            for index, (existing, _rec) in enumerate(entries):
+                if existing == path:
+                    if recursive:
+                        entries[index] = (existing, True)
+                    return
+            entries.append((path, recursive))
+
         if tool_name in WRITE_TOOLS or kind == "write":
             raw_paths = _path_args(args)
             for key in ("patch", "input"):
@@ -1421,9 +1468,8 @@ class Policy:
                 if isinstance(body, str):
                     raw_paths.extend(_patch_paths(body))
             for raw in raw_paths:
-                canonical = self._canonical_path(raw, base=base)
-                if canonical and not any(path == canonical for path, _rec in entries):
-                    entries.append((canonical, False))
+                for base in bases:
+                    add(self._canonical_path(raw, base=base))
             return entries
         if tool_name == "terminal" or kind == "shell":
             command = _command_arg(args)
@@ -1432,23 +1478,18 @@ class Policy:
             windows = _PATH is ntpath
 
             def resolve_directory(raw: str) -> bool:
-                canonical = self._canonical_path(raw, base=base)
-                return bool(canonical) and os.path.isdir(canonical)
+                for base in bases:
+                    canonical = self._canonical_path(raw, base=base)
+                    if canonical and os.path.isdir(canonical):
+                        return True
+                return False
 
             for target in sh.write_targets(command, windows=windows, is_directory=resolve_directory):
-                canonical = self._canonical_path(target, base=base)
-                if canonical and not any(path == canonical for path, _rec in entries):
-                    entries.append((canonical, False))
+                for base in bases:
+                    add(self._canonical_path(target, base=base))
             for target in sh.recursive_delete_targets(command, windows=windows):
-                canonical = self._canonical_path(target, base=base)
-                if not canonical:
-                    continue
-                for index, (path, _rec) in enumerate(entries):
-                    if path == canonical:
-                        entries[index] = (path, True)
-                        break
-                else:
-                    entries.append((canonical, True))
+                for base in bases:
+                    add(self._canonical_path(target, base=base), recursive=True)
         return entries
 
     def _write_paths(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
@@ -1508,6 +1549,8 @@ class Policy:
                 return _deny("DB_WRITE", "kanban database is read-only for agents; use the kanban CLI or hooks.")
 
         for path, recursive in entries:
+            if self._match(self._read, path):
+                return _deny("READ_BLOCKED", f"{path} matches protected_read_patterns.")
             hit = self._control_hit(path, self._always, recursive)
             if hit:
                 return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
@@ -1516,30 +1559,29 @@ class Policy:
                 return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
 
         if tool_name in READ_TOOLS or kind in ("read", "mcp"):
-            workdir_raw = _workdir_arg(args)
-            base = self._canonical_path(workdir_raw) if workdir_raw else None
+            bases = self._directory_bases(tool_name, args)
             for raw in _path_args(args):
-                path = self._canonical_path(raw, base=base)
-                if self._match(self._read, path):
-                    return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
-                if kind != "mcp":
-                    continue
-                # An MCP tool whose suffix is not recognised gets no write kind,
-                # so every path-like argument still has to face the tier-1
-                # contract checks instead of skipping them on the fallthrough.
-                hit = self._control_hit(path, self._always)
-                if hit:
-                    return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
-                hit = self._control_hit(path, self._code)
-                if hit:
-                    return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
-                if role is not None:
-                    hit = self._control_hit(path, self._worker)
+                for base in bases:
+                    path = self._canonical_path(raw, base=base)
+                    if self._match(self._read, path):
+                        return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
+                    if kind != "mcp":
+                        continue
+                    # security: an unrecognised MCP suffix gets no write kind, so every
+                    # security: path-like argument still faces the tier-1 contract checks.
+                    hit = self._control_hit(path, self._always)
                     if hit:
-                        return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
+                        return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
+                    hit = self._control_hit(path, self._code)
+                    if hit:
+                        return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
+                    if role is not None:
+                        hit = self._control_hit(path, self._worker)
+                        if hit:
+                            return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
 
         if shell_call:
-            shell_hit = self._shell_key_read(command, args)
+            shell_hit = self._shell_key_read(command, self._directory_bases(tool_name, args))
             if shell_hit:
                 return _deny("READ_BLOCKED", f"{shell_hit} is a protected receipt key path.")
 
@@ -1550,9 +1592,9 @@ class Policy:
                     return _deny("TITLE_GATED", f"task titles starting with {prefix!r} are operator-only.")
 
         if shell_call and self.config.enforce_worktree_boundary and role is not None and role.worktree_boundary:
-            workdir_raw = _workdir_arg(args)
-            if workdir_raw and not self.in_workspace(self._canonical_path(workdir_raw)):
-                return _deny("WORKSPACE_ESCAPE", f"{profile} workdir must stay inside HERMES_KANBAN_WORKSPACE.")
+            for directory in self._explicit_dir_args(tool_name, args):
+                if not self.in_workspace(directory):
+                    return _deny("WORKSPACE_ESCAPE", f"{profile} workdir must stay inside HERMES_KANBAN_WORKSPACE.")
 
         if role is not None and role.allowed_runners and shell_call:
             runner_denial = self._runner_check(command, role, profile)
@@ -1626,9 +1668,13 @@ class Policy:
         args: Mapping[str, Any],
         *,
         shell: bool,
+        tool_name: str,
     ) -> Decision | None:
         paths = [path for path, _recursive in entries]
         workdir_raw = _workdir_arg(args)
+        if tool_name == "terminal":
+            terminal_dirs = _dir_args(args, ("workdir",))
+            workdir_raw = terminal_dirs[0] if terminal_dirs else ""
         workdir = self._canonical_path(workdir_raw) if workdir_raw else self._canonical_path(os.getcwd())
         if mode == "readonly":
             if shell:
@@ -1703,9 +1749,9 @@ class Policy:
                         "PUSH_BLOCKED", f"{profile} role {role.name!r} does not push; integration is an operator step."
                     )
             if role.scratch_only:
-                workdir_raw = _workdir_arg(args)
-                if workdir_raw and not self.in_scratch(self._canonical_path(workdir_raw)):
-                    return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
+                for directory in self._explicit_dir_args(tool_name, args):
+                    if not self.in_scratch(directory):
+                        return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
             entries = self._write_entries(tool_name, args)
             if mode == "readonly":
                 # Tier 2 is the only place that knows the mode, so the shell has to be
@@ -1745,7 +1791,7 @@ class Policy:
                             f"{profile} role {role.name!r} is read-only: `sed` may not run `w`/`e` commands.",
                         )
                 return Decision()
-            denial = self._check_role_paths(entries, mode, role, profile, args, shell=True)
+            denial = self._check_role_paths(entries, mode, role, profile, args, shell=True, tool_name=tool_name)
             if denial:
                 return denial
             return Decision()
@@ -1770,7 +1816,7 @@ class Policy:
                             f"{path} matches worker-protected pattern {hit!r}.",
                         )
                 return Decision()
-            denial = self._check_role_paths(entries, mode, role, profile, args, shell=False)
+            denial = self._check_role_paths(entries, mode, role, profile, args, shell=False, tool_name=tool_name)
             if denial:
                 return denial
             return Decision()

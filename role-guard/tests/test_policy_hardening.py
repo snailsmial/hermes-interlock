@@ -743,3 +743,98 @@ def test_unknown_mcp_tool_with_workspace_path_is_allowed_for_builder(host):
     _root, ws, _env = host
     pol = make_role_policy(host)
     assert pol.evaluate("mcp__fs__some_unknown_tool", {"path": str(ws / "src" / "app.py")}, "builder").allowed
+
+
+# ------------------------------------------------------------------- round 5
+def _decoys(tmp_path, ws):
+    return (str(tmp_path / "decoy"), str(ws / "deep" / "decoy"))
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_builtin_read_tools_ignore_decoy_directory_arguments(host, tmp_path, monkeypatch, profile):
+    root, ws, _env = host
+    monkeypatch.chdir(ws)
+    pol = make_role_policy(host)
+    rel_key = os.path.relpath(str(root / "worktree-gate" / "receipt.key"), str(ws))
+    for dir_key in ("workdir", "cwd", "working_directory"):
+        for decoy in _decoys(tmp_path, ws):
+            args = {"path": rel_key, dir_key: decoy}
+            assert pol.evaluate("read_file", args, profile).code == "READ_BLOCKED", (profile, args)
+            assert pol.evaluate("search_files", args, profile).code == "READ_BLOCKED", (profile, args)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_builtin_write_tools_ignore_decoy_directory_arguments(host, tmp_path, monkeypatch, profile):
+    root, ws, _env = host
+    monkeypatch.chdir(ws)
+    pol = make_role_policy(host)
+    rel_target = os.path.relpath(str(root / "role-guard.yaml"), str(ws))
+    patch = f"*** Begin Patch\n*** Update File: {rel_target}\n@@\n-a\n+b\n*** End Patch\n"
+    for dir_key in ("workdir", "cwd", "working_directory"):
+        for decoy in _decoys(tmp_path, ws):
+            args = {"path": rel_target, dir_key: decoy}
+            assert pol.evaluate("write_file", args, profile).code == "CONTROL_WRITE", (profile, args)
+            patch_args = {"mode": "patch", "patch": patch, dir_key: decoy}
+            assert pol.evaluate("patch", patch_args, profile).code == "CONTROL_WRITE", (profile, patch_args)
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_terminal_ignores_cwd_and_working_directory_arguments(host, tmp_path, monkeypatch, profile):
+    root, ws, _env = host
+    monkeypatch.chdir(ws)
+    pol = make_role_policy(host)
+    rel_key = os.path.relpath(str(root / "worktree-gate" / "receipt.key"), str(ws))
+    rel_target = os.path.relpath(str(root / "role-guard.yaml"), str(ws))
+    for dir_key in ("cwd", "working_directory"):
+        decoy = str(tmp_path / "decoy")
+        read_args = {"command": f"cat {rel_key}", dir_key: decoy}
+        assert pol.evaluate("terminal", read_args, profile).code == "READ_BLOCKED", (profile, read_args)
+        write_args = {"command": f"echo x > {rel_target}", dir_key: decoy}
+        assert pol.evaluate("terminal", write_args, profile).code == "CONTROL_WRITE", (profile, write_args)
+
+
+def test_mcp_tools_check_given_and_process_directory(host, tmp_path, monkeypatch):
+    root, ws, _env = host
+    monkeypatch.chdir(ws)
+    pol = make_role_policy(host)
+    rel_key = os.path.relpath(str(root / "worktree-gate" / "receipt.key"), str(ws))
+    rel_target = os.path.relpath(str(root / "role-guard.yaml"), str(ws))
+    decoy = str(tmp_path / "decoy")
+    for profile in ("default", "builder"):
+        read_args = {"path": rel_key, "workdir": decoy}
+        assert pol.evaluate("mcp__fs__file_read", read_args, profile).code == "READ_BLOCKED", (profile, read_args)
+        write_args = {"path": rel_target, "workdir": decoy}
+        assert pol.evaluate("mcp__fs__overwrite_file", write_args, profile).code == "CONTROL_WRITE", (
+            profile,
+            write_args,
+        )
+        shell_read = {"command": f"cat {rel_key}", "cwd": decoy}
+        assert pol.evaluate("mcp__serena__execute_shell_command", shell_read, profile).code == "READ_BLOCKED", (
+            profile,
+            shell_read,
+        )
+        shell_write = {"command": f"echo x > {rel_target}", "working_directory": decoy}
+        assert pol.evaluate("mcp__serena__execute_shell_command", shell_write, profile).code == "CONTROL_WRITE", (
+            profile,
+            shell_write,
+        )
+    given = {"path": "role-guard.yaml", "workdir": str(root)}
+    for profile in ("default", "builder"):
+        assert pol.evaluate("mcp__fs__overwrite_file", given, profile).code == "CONTROL_WRITE", profile
+    for dir_key in ("cwd", "working_directory"):
+        anchor = {dir_key: str(root)}
+        write_args = {"path": "role-guard.yaml", **anchor}
+        assert pol.evaluate("mcp__fs__overwrite_file", write_args, "builder").code == "CONTROL_WRITE", write_args
+        read_args = {"path": "worktree-gate/receipt.key", **anchor}
+        assert pol.evaluate("mcp__fs__file_read", read_args, "builder").code == "READ_BLOCKED", read_args
+
+
+@pytest.mark.parametrize("profile", ("default", "builder"))
+def test_protected_read_patterns_apply_to_write_like_tools(host, profile):
+    root, ws, _env = host
+    pol = make_role_policy(host)
+    key = str(root / "worktree-gate" / "receipt.key")
+    copy_args = {"source": key, "destination": str(ws / "copied.key")}
+    assert pol.evaluate("mcp__fs__copy_file", copy_args, profile).code == "READ_BLOCKED"
+    move_patch = f"*** Begin Patch\n*** Move File: {key} -> {ws / 'moved.txt'}\n*** End Patch\n"
+    assert pol.evaluate("patch", {"mode": "patch", "patch": move_patch}, profile).code == "READ_BLOCKED"

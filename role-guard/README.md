@@ -96,7 +96,8 @@ suffixes run the path-read checks. A suffix counts as read-like only when its
 else (`archive_list`, `drop_view`) falls through to `UNKNOWN_TOOL` for
 restricted roles and can be opened with `allowed_tools`. An unrecognised MCP
 suffix is still checked path by path before any role fallthrough for every
-profile: each path-like argument (resolved with the call's `workdir`) is tested
+profile: each path-like argument (resolved against both the call's directory
+argument and the process directory) is tested
 against `protected_read_patterns` (`READ_BLOCKED`), `always_control_patterns`
 (`CONTROL_WRITE`), `protected_control_code_patterns` (`CONTROL_CODE`) and, for
 non-operator roles, `worker_control_patterns` (`CONTROL_WRITE`), so
@@ -183,9 +184,15 @@ roles block.
 
 Reads and writes share one canonicaliser: shell `$VAR`/`${VAR}` and `~` are
 expanded, Windows MSYS/Cygwin drive prefixes (`/c/...`, `/cygdrive/c/...`) map to
-`C:/...`, relative paths join against `workdir`, and links/junctions are resolved
-before the scratch and workspace exemptions and before path matching. `write_file`
-and `echo x >` therefore get the same decision for the same canonical path.
+`C:/...`, relative paths join against the directory the host actually uses, and
+links/junctions are resolved before the scratch and workspace exemptions and
+before path matching. `write_file` and `echo x >` therefore get the same
+decision for the same canonical path. The directory argument a call carries
+follows the host: built-in file tools (including V4A patch headers) ignore
+`workdir`/`cwd`/`working_directory` and resolve against the process directory,
+`terminal` honours `workdir` only, and MCP tools may honour any of the three, so
+their paths are checked against both the given directory and the process
+directory and the call is denied if either reading is denied.
 
 `worker_control_patterns` and `protected_control_code_patterns` are anchored to
 `{hermes_root}` — the host root, i.e. `HERMES_HOME` with a trailing
@@ -257,7 +264,10 @@ The shared `worktree-gate.yaml` is read as data (the guard does not import
 and the default key path stays protected. Read paths are normalised (relative
 paths, `~` and `..` included) before matching, and configured key paths are
 normalised the same way. `read_file` and `search_files` hits are denied with
-`READ_BLOCKED`.
+`READ_BLOCKED`. Write-like tools (MCP copy/move/write tools and V4A patch
+headers, including both ends of `Move File`) run the same protected-read check
+on every target path, so copying or moving the key is `READ_BLOCKED` rather than
+a plain write.
 
 Obvious shell commands that name a protected key path (`cat`, `head`, `grep`,
 `sed -n`, `base64`, interpreters given the path as an argument, redirects, …)
