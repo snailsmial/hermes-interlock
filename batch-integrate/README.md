@@ -144,7 +144,9 @@ Receipts are searched in `--evidence-dir` flags, `HERMES_EVIDENCE_DIR`, each
 An optional `batch-integrate.yaml` next to the Hermes root may set
 `tmp_worktree_root`, `require_pr_body_sections`, `title_max_length`,
 `default_pr_label`, `default_pr_draft` and `state_dir`; the CLI flags and the
-board manifest take precedence where they exist.
+board manifest take precedence where they exist. That YAML file is the only
+source for these settings: the plugin manifest declares no `config_schema` keys,
+because this module reads none through the host plugin context.
 
 ## Tests
 

@@ -4,7 +4,7 @@ version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/batch-integrate
+homepage: https://github.com/snailsmial/hermes-interlock/tree/dev/batch-integrate
 author: snailb
 description: >
   Merge card branches in an ephemeral integration worktree, run verification,
@@ -23,25 +23,3 @@ provides_tools: []
 provides_hooks: []
 python_dependencies:
   - "PyYAML>=6.0,<7"
-
-config_schema:
-  default_pr_draft:
-    type: bool
-    default: true
-    description: "Open integration PRs as draft by default."
-  default_pr_label:
-    type: str
-    default: "ai-bot"
-    description: "GitHub label applied to integration PRs (empty to disable). Single source for the label."
-  tmp_worktree_root:
-    type: str
-    default: ""
-    description: "Parent directory for ephemeral integration worktrees (defaults to the system TMPDIR)."
-  require_pr_body_sections:
-    type: list
-    default: ["Summary", "Evidence", "Merge Danger"]
-    description: "Required H2 headings enforced by `hermes integrate pr-check`."
-  title_max_length:
-    type: int
-    default: 100
-    description: "Hard maximum character length for conventional PR titles."

@@ -26,6 +26,7 @@ import ntpath
 import os
 import posixpath
 import re
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1080,6 +1081,15 @@ def _truthy(value: str | None) -> bool:
 
 def hermes_root(home: str | None = None) -> Path:
     """Hermes root: ``HERMES_HOME`` with a trailing ``/profiles/<name>`` removed."""
+    if not home and not os.environ.get("HERMES_HOME"):
+        if sys.platform == "win32":
+            base = (os.environ.get("LOCALAPPDATA") or "").strip()
+            if base:
+                home = str(Path(base).expanduser() / "hermes")
+            else:
+                home = str(Path.home() / "AppData" / "Local" / "hermes")
+        else:
+            home = str(Path.home() / ".hermes")
     raw = home or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
     path = Path(raw).expanduser()
     parts = path.parts

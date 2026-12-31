@@ -4,7 +4,7 @@ version: 0.4.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/kanban-ops
+homepage: https://github.com/snailsmial/hermes-interlock/tree/dev/kanban-ops
 author: snailb
 description: >
   Read-only board statistics, a stalled-card observer, guided host setup
@@ -21,6 +21,8 @@ description: >
   profile `config.yaml`, a `plugins/` directory, or to the board.
 kind: standalone
 requires_hermes: ">=0.23.6"
+python_dependencies:
+  - "PyYAML>=6.0,<7"
 tags: [kanban, observability, skills]
 provides_tools: []
 provides_hooks: []

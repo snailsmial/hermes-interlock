@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -195,11 +196,13 @@ def _check_profile_name(name: str) -> None:
 def _normalize_mapping(
     mappings: Mapping[str, Sequence[str]],
     operators: Sequence[str],
+    *,
+    allow_custom_roles: bool = False,
 ) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
     cleaned: dict[str, tuple[str, ...]] = {}
     seen: dict[str, str] = {}
     for role in sorted(mappings):
-        if role not in ROLE_NAMES:
+        if not allow_custom_roles and role not in ROLE_NAMES:
             raise SetupError(f"unknown role {role!r}; known roles: {', '.join(ROLE_NAMES)}")
         profiles = tuple(sorted({str(profile).strip() for profile in mappings[role] if str(profile).strip()}))
         if not profiles:
@@ -278,81 +281,255 @@ def _role_settings_lines(role: str) -> list[str]:
     return [line for line in fragment[start:] if line.startswith("    ") and not line.lstrip().startswith("profiles:")]
 
 
-def _yaml_scalar_item(text: str) -> str:
-    item = text.strip()
-    if len(item) >= 2 and item[0] == item[-1] and item[0] in "\"'":
-        item = item[1:-1]
-    return item
+ROLE_MODES = frozenset({"readonly", "docs_only", "rw"})
+MODE_RANK = {"readonly": 0, "docs_only": 1, "rw": 2}
+ROLE_KEYS = frozenset(
+    {"profiles", "mode", "write_globs", "scratch_only", "allow_push", "worktree_boundary", "allowed_runners"}
+)
+OVERRIDE_KEYS = frozenset({"mode", "allow_push"})
+UNMAPPED_POLICIES = frozenset({"deny", "legacy", "warn"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off", "none", ""})
+_BOOL_KEYS = frozenset({"enabled", "strict_config", "enforce_worktree_boundary"})
+_LIST_KEYS = frozenset(
+    {
+        "worker_profiles",
+        "operator_profiles",
+        "orchestrator_write_globs",
+        "scratch_roots",
+        "always_control_patterns",
+        "worker_control_patterns",
+        "protected_control_code_patterns",
+        "protected_read_patterns",
+        "protected_db_patterns",
+        "guarded_env_patterns",
+        "operator_only_commands",
+        "gated_title_prefixes",
+    }
+)
+_PATTERN_KEYS = frozenset(
+    {
+        "always_control_patterns",
+        "worker_control_patterns",
+        "protected_control_code_patterns",
+        "protected_read_patterns",
+        "protected_db_patterns",
+        "guarded_env_patterns",
+    }
+)
+_MAPPING_KEYS = frozenset({"roles", "reviewer_allowed_runners", "role_overrides"})
+_INPUT_KEYS = _BOOL_KEYS | _LIST_KEYS | _MAPPING_KEYS | {"shared_config_path", "unmapped_profile_policy"}
+_LEGACY_ROLE_MODES = {"orchestrator": "docs_only", "scout": "rw", "builder": "rw", "reviewer": "readonly"}
+_IMPLICIT_WORKER_ROLE = "worker"
+_DEFAULT_WORKERS = ("orchestrator", "scout", "builder", "reviewer")
+_DEFAULT_OPERATORS = ("default",)
 
 
-def _parse_flow_list(value: str) -> tuple[str, ...]:
-    text = value.strip()
-    if not (text.startswith("[") and text.endswith("]")):
-        raise SetupError(f"expected an inline YAML list, got {value!r}")
-    inner = text[1:-1].strip()
-    if not inner:
+def _parse_flag(value: object, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUTHY:
+            return True
+        if text in _FALSY:
+            return False
+    raise SetupError(f"{field_name} must be a boolean, not {value!r}")
+
+
+def _parse_str_list(value: object, field_name: str) -> tuple[str, ...]:
+    if value is None:
         return ()
-    return tuple(_yaml_scalar_item(part) for part in inner.split(","))
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise SetupError(f"{field_name} must be a list of strings, not {value!r}")
+    return tuple(str(item).strip() for item in value if str(item).strip())
 
 
-def read_config_mappings(text: str) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+def _load_yaml_document(text: str) -> object:
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover - PyYAML is a declared dependency
+        raise SetupError("PyYAML is required to read role-guard.yaml") from exc
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        pass
+
+    def construct_mapping(loader: object, node: object, deep: bool = False) -> dict[object, object]:
+        mapping: dict[object, object] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark, "found unhashable key", key_node.start_mark
+                ) from exc
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
+    try:
+        return yaml.load(text, Loader=UniqueKeyLoader)
+    except (yaml.YAMLError, ValueError) as exc:
+        raise SetupError(f"role-guard.yaml is not valid YAML: {exc}") from exc
+
+
+def _validate_patterns(values: Mapping[object, object], root: Path | None) -> None:
+    raw_root = os.path.normpath(str(root if root is not None else "/hermes")).replace("\\", "/")
+    escaped_root = re.escape(raw_root)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for key in sorted(_PATTERN_KEYS):
+        for pattern in values.get(key, ()):
+            try:
+                re.compile(str(pattern).replace("{hermes_root}", escaped_root), flags)
+            except re.error as exc:
+                raise SetupError(f"{key} entry {pattern!r} is not a valid regex ({exc})") from exc
+
+
+def _validate_role_guard_data(
+    data: object, root: Path | None = None
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """Validate the same policy fields role-guard's ``Config.from_mapping`` validates."""
+    if data is None:
+        raise SetupError("role-guard.yaml is empty")
+    if not isinstance(data, Mapping):
+        raise SetupError("role-guard.yaml must be a mapping of settings")
+    raw = {key: value for key, value in data.items() if value is not None}
+    values: dict[object, object] = {}
+    for key, value in raw.items():
+        if key in _BOOL_KEYS:
+            values[key] = _parse_flag(value, str(key))
+        elif key in _LIST_KEYS:
+            values[key] = _parse_str_list(value, str(key))
+        elif key in _MAPPING_KEYS:
+            if not isinstance(value, Mapping):
+                raise SetupError(f"{key} must be a mapping, not {value!r}")
+            values[key] = value
+        else:
+            values[key] = value
+
+    _validate_patterns(values, root)
+
+    strict_config = bool(values.get("strict_config", False))
+    if strict_config:
+        unknown = sorted({str(key) for key in raw if key not in _INPUT_KEYS})
+        if unknown:
+            raise SetupError(f"strict_config: unknown setting(s) {unknown}")
+    policy = str(values.get("unmapped_profile_policy") or "deny").strip().lower()
+    if policy not in UNMAPPED_POLICIES:
+        raise SetupError(f"unmapped_profile_policy must be one of {sorted(UNMAPPED_POLICIES)}, not {policy!r}")
+
+    roles_raw = raw.get("roles")
+    legacy_keys = [key for key in ("worker_profiles", "operator_profiles") if key in raw]
+    role_modes: dict[str, str] = {}
+    role_allow_push: dict[str, bool] = {}
     roles: dict[str, list[str]] = {}
-    operator_items: list[str] = []
-    in_roles = False
-    current: str | None = None
-    block: tuple[str, str | None] | None = None
-    block_indent = 0
-    for raw in text.splitlines():
-        line = raw.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if block is not None and indent > block_indent and (stripped.startswith("- ") or stripped == "-"):
-            item = _yaml_scalar_item(stripped[1:])
-            if item:
-                kind, role = block
-                if kind == "operators":
-                    operator_items.append(item)
-                else:
-                    roles[role].append(item)
-            continue
-        block = None
-        if not line.startswith(" "):
-            in_roles = False
-            current = None
-            if stripped.startswith("roles:"):
-                if stripped != "roles:":
-                    raise SetupError("cannot read inline roles mapping in role-guard.yaml")
-                in_roles = True
-            elif stripped.startswith("operator_profiles:"):
-                rest = stripped.split(":", 1)[1].strip()
-                if rest:
-                    operator_items = list(_parse_flow_list(rest))
-                else:
-                    operator_items = []
-                    block = ("operators", None)
-                    block_indent = indent
-            continue
-        if not in_roles:
-            continue
-        if indent == 2 and stripped.endswith(":"):
-            name = stripped[:-1].strip()
-            current = name if PROFILE_NAME.match(name) else None
-            if current is not None:
-                roles[current] = []
-        elif indent == 4 and current is not None and stripped.startswith("profiles:"):
-            rest = stripped.split(":", 1)[1].strip()
-            if rest:
-                roles[current] = list(_parse_flow_list(rest))
+    if isinstance(roles_raw, Mapping) and roles_raw:
+        for raw_name, spec in roles_raw.items():
+            name = str(raw_name).strip()
+            if not name:
+                raise SetupError("roles has an empty role name")
+            if not isinstance(spec, Mapping):
+                raise SetupError(f"roles.{name} must be a mapping with `profiles` and `mode`")
+            unknown = sorted(str(key) for key in spec if key not in ROLE_KEYS)
+            if unknown:
+                raise SetupError(f"roles.{name} has unknown key(s) {unknown}; allowed: {sorted(ROLE_KEYS)}")
+            profiles = _parse_str_list(spec.get("profiles"), f"roles.{name}.profiles")
+            if not profiles:
+                raise SetupError(f"roles.{name}.profiles must list at least one profile")
+            mode = str(spec.get("mode") or "").strip()
+            if mode not in ROLE_MODES:
+                raise SetupError(f"roles.{name}.mode must be one of {sorted(ROLE_MODES)}, not {spec.get('mode')!r}")
+            _parse_flag(spec.get("scratch_only", False), f"roles.{name}.scratch_only")
+            allow_push = _parse_flag(spec.get("allow_push", False), f"roles.{name}.allow_push")
+            _parse_flag(spec.get("worktree_boundary", True), f"roles.{name}.worktree_boundary")
+            _parse_str_list(spec.get("write_globs"), f"roles.{name}.write_globs")
+            if allow_push and mode == "readonly":
+                raise SetupError(f"roles.{name} is read-only but sets allow_push")
+            roles[name] = list(profiles)
+            role_modes[name] = mode
+            role_allow_push[name] = allow_push
+    elif roles_raw is None or (isinstance(roles_raw, Mapping) and not roles_raw):
+        if not legacy_keys:
+            raise SetupError("no role configuration: set roles.<role>.profiles in role-guard.yaml")
+        workers = tuple(values.get("worker_profiles", _DEFAULT_WORKERS))
+        if not workers:
+            raise SetupError("worker_profiles is empty: no profile is mapped to a role")
+        for profile in workers:
+            if profile in _LEGACY_ROLE_MODES:
+                role = profile
+                role_modes[role] = _LEGACY_ROLE_MODES[role]
             else:
-                roles[current] = []
-                block = ("profiles", current)
-                block_indent = indent
-    if not any(roles.values()):
-        raise SetupError("no roles.<role>.profiles mappings found in role-guard.yaml")
-    cleaned, normalized_operators = _normalize_mapping(roles, tuple(operator_items))
+                role = _IMPLICIT_WORKER_ROLE
+                role_modes[role] = "rw"
+            role_allow_push[role] = False
+            roles.setdefault(role, []).append(profile)
+    else:
+        raise SetupError("roles must be a mapping of role name -> {profiles, mode, ...}")
+
+    profile_roles: dict[str, str] = {}
+    for name, profiles in roles.items():
+        for profile in profiles:
+            if profile in profile_roles:
+                raise SetupError(f"profile {profile!r} is mapped to two roles")
+            profile_roles[profile] = name
+
+    operators = tuple(values.get("operator_profiles", _DEFAULT_OPERATORS))
+    for profile in operators:
+        if profile in profile_roles:
+            raise SetupError(f"profile {profile!r} is both an operator profile and mapped to a role")
+
+    overrides = values.get("role_overrides", {})
+    if isinstance(overrides, Mapping):
+        for raw_profile, spec in overrides.items():
+            profile = str(raw_profile).strip()
+            role_name = profile_roles.get(profile)
+            if role_name is None:
+                raise SetupError(f"role_overrides.{profile} targets a profile with no role")
+            if not isinstance(spec, Mapping):
+                raise SetupError(f"role_overrides.{profile} must be a mapping")
+            unknown = sorted(str(key) for key in spec if key not in OVERRIDE_KEYS)
+            if unknown:
+                raise SetupError(f"role_overrides.{profile} has unknown key(s) {unknown}")
+            if "mode" in spec:
+                mode = str(spec["mode"]).strip()
+                if mode not in ROLE_MODES:
+                    raise SetupError(f"role_overrides.{profile}.mode must be one of {sorted(ROLE_MODES)}")
+                if MODE_RANK[mode] > MODE_RANK[role_modes[role_name]]:
+                    raise SetupError(f"role_overrides.{profile} widens mode; overrides may only tighten")
+            if "allow_push" in spec:
+                allow_push = _parse_flag(spec["allow_push"], f"role_overrides.{profile}.allow_push")
+                if allow_push and not role_allow_push[role_name]:
+                    raise SetupError(f"role_overrides.{profile} enables allow_push but its role does not allow pushing")
+    cleaned, normalized_operators = _normalize_mapping(roles, operators, allow_custom_roles=True)
     return cleaned, normalized_operators
+
+
+def read_config_mappings(text: str, root: Path | None = None) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return _validate_role_guard_data(_load_yaml_document(text), root=root)
+
+
+def read_config_file(path: Path) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SetupError(str(exc)) from exc
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SetupError(f"file is not UTF-8 ({exc})") from exc
+    return read_config_mappings(text, root=path.parent)
 
 
 def _path_present(path: Path) -> bool:
@@ -430,8 +607,8 @@ def source_repo() -> str:
 def next_step_lines() -> tuple[str, ...]:
     repo = source_repo()
     return (
-        f"hermes plugins install --no-enable {repo}/worktree-gate",
-        f"hermes plugins install --no-enable {repo}/role-guard",
+        f"hermes plugins install --no-enable {repo}#worktree-gate",
+        f"hermes plugins install --no-enable {repo}#role-guard",
         "hermes plugins enable worktree-gate",
         "hermes gate keygen",
         "hermes plugins enable role-guard",
@@ -454,7 +631,7 @@ def _write_new(path: Path, text: str) -> bool:
 def _config_diff(path: Path, proposed: str) -> str:
     try:
         existing = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return f"  (cannot read existing {path}: {exc})"
     lines = list(
         difflib.unified_diff(
@@ -644,8 +821,8 @@ def check_items(
     if host.config_exists:
         items.append(Check("role-guard.yaml", True, f"exists at {host.config_path}"))
         try:
-            mappings, operators = read_config_mappings(host.config_path.read_text(encoding="utf-8"))
-        except (OSError, SetupError) as exc:
+            mappings, operators = read_config_file(host.config_path)
+        except SetupError as exc:
             items.append(Check("profiles", False, f"cannot read mappings from {host.config_path}: {exc}"))
             return tuple(items)
     else:

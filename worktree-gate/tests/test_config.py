@@ -1,5 +1,9 @@
+import sys
+from pathlib import Path
+
 import pytest
-from worktree_gate import cli, config
+import yaml
+from worktree_gate import cli, config, preverify
 from worktree_gate.errors import ContractError
 
 
@@ -127,3 +131,24 @@ def test_cli_keygen_refuses_to_overwrite_even_when_force_is_passed(tmp_path, mon
     with pytest.raises(SystemExit):
         cli.main(["keygen", "--out", str(key), "--force"])
     assert key.read_bytes() == before
+
+
+def test_plugin_manifest_declares_only_settings_the_module_reads_through_host_config():
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8"))
+    declared = set(manifest.get("config_schema") or {})
+    assert declared == set(preverify.HOST_CONFIG_KEYS) == {"enforce"}
+
+
+def test_hermes_root_uses_windows_localappdata_without_hermes_home(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", "/srv/LocalAppData")
+    assert config.hermes_root() == Path("/srv/LocalAppData/hermes")
+
+
+def test_hermes_root_windows_fallback_without_localappdata(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: Path("/home/alice"))
+    assert config.hermes_root() == Path("/home/alice/AppData/Local/hermes")

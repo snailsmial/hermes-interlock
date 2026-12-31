@@ -4,7 +4,7 @@ version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/role-guard
+homepage: https://github.com/snailsmial/hermes-interlock/tree/dev/role-guard
 author: snailb
 description: >
   Two-phase pre_tool_call contract and role boundary guard: always-enforced
