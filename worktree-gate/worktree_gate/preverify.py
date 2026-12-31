@@ -150,6 +150,8 @@ class Context:
     task: str
     repo: Path
     commit: str
+    tree: str
+    manifest_digest: str
     required: tuple[str, ...]
     root: Path
     state_dir: Path
@@ -321,7 +323,7 @@ def _continue_message(context: Context, missing: Sequence[str], stale: Mapping[s
     """Name the missing/stale preset and the one command that fixes it."""
     parts: list[str] = []
     if missing:
-        parts.append(f"no receipt for {', '.join(missing)}")
+        parts.append(f"no current passing receipt for {', '.join(missing)}")
     if stale:
         seen = ", ".join(sorted({commit[:12] for commit in stale.values()}))
         parts.append(f"a stale receipt for {', '.join(stale)} at {seen}")
@@ -365,7 +367,11 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
     board_path = root.joinpath(*BOARD_SUBDIR, board)
     try:
         loaded = manifest.load_manifest(board_path / MANIFEST_NAME)
-    except ContractError as exc:
+        if settings.allow_repo_overlay:
+            overlay = manifest.load_overlay(loaded.repo_root, loaded.base_ref, board)
+            if overlay is not None:
+                loaded = manifest.load_manifest(board_path / MANIFEST_NAME, overlay=overlay)
+    except (OSError, subprocess.SubprocessError, ContractError) as exc:
         raise _Unavailable(f"{board_path / MANIFEST_NAME}: {exc}") from exc
     if loaded.board_slug != board:
         raise _Unavailable(f"{board_path / MANIFEST_NAME}: board_slug {loaded.board_slug!r} does not match {board!r}")
@@ -389,6 +395,8 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
         task=task,
         repo=repo,
         commit=commit,
+        tree=_git_tree(repo, commit),
+        manifest_digest=loaded.digest,
         required=required,
         root=root,
         state_dir=settings.state_dir,
@@ -425,6 +433,11 @@ def _git_probe(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _git_head(repo: Path) -> str:
     proc = _git_probe(repo, "rev-parse", "HEAD")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_tree(repo: Path, commit: str) -> str:
+    proc = _git_probe(repo, "rev-parse", f"{commit}^{{tree}}")
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -493,13 +506,13 @@ def _read_receipts(
 ) -> tuple[dict[str, Path], dict[str, str], list[tuple[Path, str]]]:
     """``(passed, stale, tampered)`` for one task at one commit."""
     key = _receipt_key(context)
-    passed: dict[str, Path] = {}
+    current: list[dict[str, Any]] = []
     stale: dict[str, str] = {}
     tampered: list[tuple[Path, str]] = []
     for path in _task_receipts(_receipt_dirs(context, env), context.board, context.task):
         try:
             receipt, signature = evidence.read_receipt(path)
-            evidence.check_receipt(receipt, signature, key, path=path)
+            version = evidence.check_receipt(receipt, signature, key, path=path)
         except ContractError as exc:
             if exc.code == "RECEIPT_INVALID":
                 tampered.append((path, exc.code))
@@ -510,8 +523,12 @@ def _read_receipts(
         if fields["commit"] != context.commit:
             stale[fields["preset"]] = fields["commit"]
             continue
-        if fields["exit_code"] == 0:
-            passed[fields["preset"]] = path
+        current.append({**fields, "version": version, "path": str(path)})
+    passed: dict[str, Path] = {}
+    for preset in context.required:
+        newest = evidence.deciding_receipt(current, preset, manifest=context.manifest_digest, tree=context.tree)
+        if newest is not None and evidence.passes(newest):
+            passed[preset] = Path(newest["path"])
     return passed, stale, tampered
 
 
