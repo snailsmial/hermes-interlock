@@ -39,6 +39,7 @@ class FakeCtx:
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = dict(config or {})
         self.hooks: list[tuple[str, Any]] = []
+        self.commands: list[tuple[str, Any, Any]] = []
 
     def get_config(self, key: str, default: Any = None) -> Any:
         return self.config.get(key, default)
@@ -46,8 +47,10 @@ class FakeCtx:
     def register_hook(self, name: str, callback: Any) -> None:
         self.hooks.append((name, callback))
 
-    def register_cli_command(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
+    def register_cli_command(
+        self, name: str, _help: str, setup_fn: Any, handler_fn: Any = None, **_kwargs: Any
+    ) -> None:
+        self.commands.append((name, setup_fn, handler_fn))
 
     def hook(self) -> Any:
         assert [name for name, _ in self.hooks] == ["pre_verify"], self.hooks
@@ -512,6 +515,84 @@ def test_package_register_exposes_the_hook_and_the_cli():
     ctx = FakeCtx()
     worktree_gate.register(ctx)
     assert [name for name, _ in ctx.hooks] == ["pre_verify"]
+
+
+@pytest.mark.parametrize("text", ["allow_repo_overlay: maybe\n", "state_dir: [unclosed\n"])
+def test_package_register_survives_bad_shared_config_and_command_reports_config_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], caplog: Any, text: str
+):
+    import argparse
+
+    import worktree_gate
+
+    monkeypatch.setattr(preverify, "_CONFIG", preverify._CONFIG)
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / "worktree-gate.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.delenv("HERMES_GATE_STATE_DIR", raising=False)
+    ctx = FakeCtx()
+    with caplog.at_level("WARNING", logger="worktree_gate.preverify"):
+        worktree_gate.register(ctx)
+    assert [name for name, _ in ctx.hooks] == ["pre_verify"]
+    assert [name for name, _, _ in ctx.commands] == ["gate"]
+    assert preverify._CONFIG.enforce is None
+    assert any("enforce" in record.getMessage() for record in caplog.records)
+    _, setup_fn, handler_fn = ctx.commands[0]
+    parser = argparse.ArgumentParser()
+    setup_fn(parser)
+    args = parser.parse_args(["check", "--board", "demo"])
+    assert handler_fn(args) == 2
+    err = capsys.readouterr().err
+    assert "CONFIG_INVALID" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("text", ["allow_repo_overlay: maybe\n", "state_dir: [unclosed\n"])
+@pytest.mark.parametrize("host_config", [None, {"enforce": True}])
+def test_broken_shared_config_returns_a_config_invalid_directive_inside_a_board_task(
+    workspace, text: str, host_config: dict[str, Any] | None
+):
+    (workspace["home"] / "worktree-gate.yaml").write_text(text, encoding="utf-8")
+    hook = enforce(host_config)
+
+    decision = hook(**payload())
+
+    assert decision is not None
+    assert decision["action"] == "continue"
+    assert "CONFIG_INVALID" in decision["message"]
+    assert "worktree-gate.yaml" in decision["message"]
+    (line,) = shadow_lines(workspace)
+    assert line["code"] == "config-invalid"
+    assert line["would"] == "continue"
+    assert line["enforce"] is True
+
+
+@pytest.mark.parametrize("host_config", [None, {"enforce": True}])
+def test_broken_shared_config_outside_a_board_task_stays_silent(
+    workspace, monkeypatch: pytest.MonkeyPatch, host_config: dict[str, Any] | None
+):
+    (workspace["home"] / "worktree-gate.yaml").write_text("allow_repo_overlay: maybe\n", encoding="utf-8")
+    monkeypatch.delenv("HERMES_KANBAN_BOARD")
+    hook = enforce(host_config)
+
+    assert hook(**payload()) is None
+
+    (line,) = shadow_lines(workspace)
+    assert line["code"] == "context-unavailable"
+    assert line["would"] is None
+
+
+def test_fixed_shared_config_takes_effect_without_a_restart(workspace):
+    path = workspace["home"] / "worktree-gate.yaml"
+    path.write_text("allow_repo_overlay: maybe\n", encoding="utf-8")
+    hook = enforce()
+
+    assert hook(**payload()) is not None
+    path.write_text("enforce: false\n", encoding="utf-8")
+
+    assert hook(**payload()) is None
+    assert shadow_lines(workspace)[-1]["enforce"] is False
 
 
 def test_module_docstring_states_what_it_does_and_does_not():

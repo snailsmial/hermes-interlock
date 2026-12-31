@@ -11,7 +11,7 @@ removes nothing, moves nothing, and writes no receipt.
 | Command | What it does |
 | --- | --- |
 | `doctor` | resolved paths, key status, manifest health |
-| `keygen` | create a 0600 HMAC key (never overwrites) |
+| `keygen` | create a 0600 HMAC key (refuses to overwrite; no `--force`) |
 | `check` | validate a board manifest and list its presets |
 | `prepare` | materialize a task worktree from the manifest (idempotent) |
 | `heal` | repair a missing or stale task worktree without discarding local work |
@@ -76,7 +76,8 @@ without an interactive `/dev/tty`. It verifies a `review-run` receipt (signed
 `resolvedDependencies.manifest` equal to the current manifest digest — the
 SHA-256 of the exact host `orchestration.json` bytes, or a domain-separated
 digest over those bytes plus the exact overlay blob bytes when
-`allow_repo_overlay` merged one), prompts with the checks and manifest digest
+`allow_repo_overlay` merged one; presets omitted by another preset's
+`skip_names` are not required), prompts with the checks and manifest digest
 plus a one-time nonce over `/dev/tty`, and atomically writes the attestation
 record to `<state_dir>/attestations/<board>/<task>.json`. `verify` refuses to
 sign (`MANIFEST_DRIFT`) if the host manifest or overlay blob changes while the
@@ -130,11 +131,59 @@ root, and the store that judges workers must not be writable by them. Under it:
 
 ## Overlay trust boundary
 
-A repo overlay can only set `command`, `workdir` (relative, no `..`) and
-`timeout_seconds`. `env_by_profile`, `cleanup_hooks` and `lock_free` are host-only
-(`OVERLAY_FORBIDDEN`), and a name that exists in both places fails closed with
-`PRESET_CONFLICT` instead of silently shadowing. An overlay preset is therefore
-always serial, and it can never redirect the target ref.
+A repo overlay can only set `command`, `workdir` and `timeout_seconds`.
+`workdir` must be relative on every OS: POSIX and Windows separators are both
+parsed, so a drive (`C:/Windows`), root/UNC path, or `..` segment fails with
+`MANIFEST_INVALID` in the manifest and in both JSON schemas. At run time the
+joined path is resolved and must remain inside the repository; a `workdir`
+symlink that leads outside is refused with `MANIFEST_INVALID`. `env_by_profile`,
+`cleanup_hooks` and `lock_free` are host-only (`OVERLAY_FORBIDDEN`), and a name
+that exists in both places fails closed with `PRESET_CONFLICT` instead of
+silently shadowing. An overlay preset is therefore always serial, and it can
+never redirect the target ref.
+
+## Shared config and preset run options
+
+`worktree-gate.yaml` is parsed strictly: invalid YAML, a non-mapping document,
+wrong types, unexpandable paths and unrecognised booleans are `CONFIG_INVALID`
+(exit 2, no traceback), and the error names the file. Booleans accept YAML
+booleans, `1`/`0`, or the strings
+`true/false/yes/no/on/off`; `"false"` disables `allow_repo_overlay`, it does not
+enable it. Integer timeouts must be non-negative integers, and `extra_safe_env`
+must be a list of names. A key left null (for example `state_dir:`) means the
+default. A broken shared config never unloads the plugin: the `gate` command
+stays available to report `CONFIG_INVALID`, and the `pre_verify` hook stays
+registered. On a coding turn inside a board task the hook returns a `continue`
+directive naming the file and `CONFIG_INVALID` (fail-closed), even when
+`enforce` is unset; outside a board task it stays silent. `enforce` is re-read
+from `worktree-gate.yaml` on every turn, so fixing the file takes effect without
+a restart; a host plugin config that sets `enforce` explicitly overrides it.
+
+Preset run keys:
+
+- `max_attempts` (1-10): `verify` retries a failing or timed-out preset until it
+  passes or reaches the limit. Each attempt keeps its own logs (`stdout.log` /
+  `stderr.log`, then `stdout.<n>.log` / `stderr.<n>.log`), and `attempts` is
+  recorded in the JSON output and as `result.attempts` in the receipt.
+- `skip_names`: presets removed from the required set computed by `review-run`,
+  `approve-merge` and the `pre_verify` hook (transitively until stable). An
+  explicit `review-run --require` only applies `skip_names` of the selected
+  presets.
+- `fail_fast` (default `true`): `review-run` stops inspecting required presets
+  after the first preset that has a failing/timed-out receipt; set it to `false`
+  to report every failing preset. Missing presets never stop the inspection.
+
+## Process cleanup guarantee
+
+POSIX: the preset runs in its own session/process group. On timeout the group
+gets `SIGTERM`, then `SIGKILL` after the grace period; after the leader exits,
+`SIGKILL` is still sent to its process group even when the pipes closed early,
+so a redirected background child in the same group cannot survive. The direct
+child is always reaped. A child that calls `setsid()` leaves the process group
+and can survive; its pipes are drained only for the grace window so it cannot
+wedge the lock. Windows: the child is created suspended, assigned to the
+kill-on-close Job Object, and only then resumed, so it runs no code outside the
+job; closing the job kills the tree. `cleanup_hooks` use the same supervision.
 
 ## Receipts: integrity, not authentication
 
@@ -154,8 +203,10 @@ with `enforce: false` (the default) — writes one JSON shadow line per turn
 instead of blocking. With `enforce: true` it returns the documented
 `{"action": "continue"}` / `{"decision": "block"}` directive naming the missing
 preset and the exact `hermes gate verify …` / `review-run` command. An
-unreadable board, manifest, key or evidence directory degrades to a warning
-line, never a block; only a tampered receipt (`RECEIPT_INVALID`) fails closed.
+unreadable `worktree-gate.yaml` returns a `CONFIG_INVALID` continue directive
+inside a board task and stays silent outside one. An unreadable board,
+manifest, key or evidence directory degrades to a warning line, never a block;
+only a tampered receipt (`RECEIPT_INVALID`) fails closed.
 
 ## Compatibility
 

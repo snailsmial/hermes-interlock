@@ -5,9 +5,11 @@ single host-wide queue: one ``flock`` on ``<state_dir>/verify.lock`` serialises
 every verification across every board (``lock_free`` skips only the per-preset
 guard, never that host lock), the child environment is reduced to ``SAFE_ENV``
 plus ``HERMES_EVIDENCE_DIR``, and each run is supervised as a process group so a
-timeout kills the whole group (SIGTERM, then SIGKILL after a grace period).
-Both output streams are captured into the run's evidence directory, and the
-signed receipt is published atomically.
+timeout kills the whole group (SIGTERM, then SIGKILL after a grace period) and
+a normal exit still SIGKILLs any child left in that group. On Windows the child
+is created suspended, placed in a kill-on-close Job Object, then resumed. Both
+output streams are captured into the run's evidence directory, and the signed
+receipt is published atomically.
 
 ``collect`` and ``review-run`` are readers: they verify existing receipts with
 the one host-shared key (``<state_dir>/receipt.key``, or
@@ -243,7 +245,7 @@ def _receipt_key_path(settings: config.Settings) -> Path:
     """The host-shared key file: the configured path, else ``<state_dir>/receipt.key``."""
     configured = (settings.evidence_key_file or "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return config.expand_path(configured, "evidence_key_file")
     return settings.state_dir / evidence.RECEIPT_KEY_NAME
 
 
@@ -563,7 +565,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_keygen(args: argparse.Namespace) -> int:
     out = args.out or str(config.load_settings().state_dir / evidence.RECEIPT_KEY_NAME)
-    path = evidence.keygen(out, force=args.force)
+    path = evidence.keygen(out, force=False)
     print(f"created {path} (mode 0600, {evidence.KEY_MIN_BYTES} bytes)")
     return 0
 
@@ -722,10 +724,7 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         raise ContractError("WORKTREE_MISSING", f"cannot resolve HEAD in {repo_root}")
     expected_manifest = loaded.digest
     expected_tree = _git_field(repo_root, f"{commit}^{{tree}}")
-    required = tuple(dict.fromkeys(args.require)) if args.require else tuple(sorted(loaded.presets))
-    unknown = [name for name in required if name not in loaded.presets]
-    if unknown:
-        raise ContractError("PRESET_UNKNOWN", ", ".join(unknown))
+    required = manifest.effective_required(loaded.presets, tuple(dict.fromkeys(args.require)) if args.require else None)
     key = _receipt_key(settings)
     report = collect_receipts(
         receipt_dirs(args, root, settings),
@@ -754,6 +753,8 @@ def cmd_review_run(args: argparse.Namespace) -> int:
             findings.append({"preset": preset, "status": "verified", "receipt": newest["path"]})
         else:
             findings.append({"preset": preset, "status": "failing" if candidates else "missing", "receipt": None})
+            if candidates and loaded.presets[preset].fail_fast:
+                break
     blocking = [item for item in report["rejected"] if _blocks_task(item, board, task)]
     ready = all(item["status"] == "verified" for item in findings) and not blocking
     decision = "ready" if ready else "blocked"
@@ -874,7 +875,7 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
                 f"{path}: preset is {fields['preset']!r}, expected {REVIEW_PRESET!r}",
             )
         loaded = load_board(board, settings, root)
-        missing_presets = sorted(set(loaded.presets) - set(fields["checks"]))
+        missing_presets = sorted(set(manifest.effective_required(loaded.presets)) - set(fields["checks"]))
         if missing_presets:
             raise ContractError(
                 "RECEIPT_INVALID",
@@ -910,7 +911,9 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             f"nonce: {nonce}\n"
         )
         typed = tty.read_line(float(settings.tty_approval_timeout_seconds))
-        if not hmac.compare_digest(typed, nonce):
+        # Windows getwch() can hand back lone surrogates for non-BMP input: encode
+        # with surrogatepass so a mismatch is ATTESTATION_FAILED, never a traceback.
+        if not hmac.compare_digest(typed.encode("utf-8", errors="surrogatepass"), nonce.encode("utf-8")):
             raise ContractError("ATTESTATION_FAILED", f"{board}/{task} at {head}: nonce not matched, nothing approved")
         attestation = {
             "attestation": "approve-merge",
@@ -1047,6 +1050,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         started=result.started,
         ended=result.ended,
         runner=profile,
+        attempts=result.attempts,
     )
     sign_with_signal(receipt, SIGNAL_VERIFY)
     path = evidence.write_receipt(settings.receipts_dir, receipt, evidence.sign(key, receipt))
@@ -1060,6 +1064,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 "tree": tree,
                 "exit_code": result.exit_code,
                 "timed_out": result.timed_out,
+                "attempts": result.attempts,
                 "receipt": str(path),
                 "raw_output_paths": [str(item) for item in result.output_paths],
                 "cleanup": list(result.cleanup),
@@ -1148,10 +1153,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    """Run one subcommand; a handler's ``ContractError`` becomes exit 2 on the host CLI path too."""
     handler = getattr(args, "handler", None)
     if handler is None:  # pragma: no cover - argparse always sets it
         raise ContractError("USAGE", "no subcommand handler")
-    return int(handler(args) or 0)
+    try:
+        return int(handler(args) or 0)
+    except ContractError as exc:
+        print(f"hermes-gate: {exc}", file=sys.stderr)
+        return 2
 
 
 def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -1162,9 +1172,8 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     doctor.add_argument("--board")
     doctor.set_defaults(handler=cmd_doctor)
 
-    keygen = subs.add_parser("keygen", help="create a 0600 HMAC key (never overwrites)")
+    keygen = subs.add_parser("keygen", help="create a 0600 HMAC key (refuses to overwrite)")
     keygen.add_argument("--out")
-    keygen.add_argument("--force", action="store_true")
     keygen.set_defaults(handler=cmd_keygen)
 
     check = subs.add_parser("check", help="validate a board manifest and list presets")
@@ -1317,11 +1326,18 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         epilog=(
             "Child environment: only SAFE_ENV names, the host's extra_safe_env and the preset's env_by_profile "
             "allowlist are inherited, plus HERMES_EVIDENCE_DIR; agent tokens and other secrets never reach the "
-            "build. Timeout: preset timeout_seconds (0 uses cmd_timeout_seconds; 0 there means none) sends SIGTERM "
-            "to the whole process group, then SIGKILL after a grace period, and the direct child is always reaped, "
-            "so no orphan or zombie survives. cleanup_hooks run after the preset under the same supervision. Stdout "
-            "and stderr are drained, bounded and reported as raw_output_paths; the signed receipt is written "
-            "atomically (tmp + rename)."
+            "build. workdir is resolved and refused (MANIFEST_INVALID) if it escapes the repository, including via a "
+            "symlink. Timeout and exit: preset timeout_seconds (0 uses cmd_timeout_seconds; 0 there means none) sends "
+            "SIGTERM to the whole process group, then SIGKILL after a grace period; once the leader exits SIGKILL is "
+            "still sent to its process group even if the pipes already closed, so a redirected background child in "
+            "that group cannot survive. A child that calls setsid() leaves the group and can survive; its pipes are "
+            "drained only for the grace window. The direct child is always reaped. On Windows the child is created "
+            "suspended, assigned to the kill-on-close Job Object, then resumed, so it runs no code outside the job. "
+            "max_attempts retries a failed or timed-out preset until that limit; each attempt keeps its own logs "
+            "(stdout.log/stderr.log, then stdout.<n>.log/stderr.<n>.log) and the final attempt count is recorded as "
+            "attempts in the JSON output and result.attempts in the receipt. cleanup_hooks run after the preset "
+            "under the same supervision. Stdout and stderr are drained, bounded and reported as raw_output_paths; the "
+            "signed receipt is written atomically (tmp + rename)."
         ),
     )
     verify.add_argument("preset")
@@ -1363,14 +1379,22 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "Print the review decision for one task at one commit plus the receipt paths it used. Every "
             "required preset needs a v2 receipt for that commit with exit code 0; a refused receipt that "
             "names this board and task blocks the decision. Required presets default to the board manifest's "
-            "presets and can be narrowed with --require."
+            "presets and can be narrowed with --require; skip_names declared by the selected presets are "
+            "then applied transitively (including to names passed with --require). A preset with fail_fast "
+            "(default true) stops the inspection after the first preset with a failing receipt; set "
+            "fail_fast: false on that preset to keep reporting later ones."
         ),
     )
     review_run.add_argument("--board")
     review_run.add_argument("--task")
     review_run.add_argument("--head", help="commit to review (default: HEAD of --repo)")
     review_run.add_argument("--repo", help="repo or worktree whose HEAD is reviewed")
-    review_run.add_argument("--require", action="append", default=[], help="preset that must pass (repeatable)")
+    review_run.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        help="preset that must pass (repeatable; still subject to skip_names of the other selected presets)",
+    )
     review_run.add_argument("--evidence-dir", action="append", default=[], help="extra evidence dir (repeatable)")
     review_run.add_argument("--allow-v1-receipt", action="store_true", help="accept pre-v2 receipts (HMAC only)")
     review_run.add_argument("--json", action="store_true", help="machine-readable decision")
@@ -1395,11 +1419,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    try:
-        return dispatch(args)
-    except ContractError as exc:
-        print(f"hermes-gate: {exc}", file=sys.stderr)
-        return 2
+    return dispatch(args)
 
 
 def command_entry(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - CLI shim
