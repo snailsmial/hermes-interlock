@@ -2,10 +2,15 @@ from shell_parser import (
     argv,
     copy_destination,
     env_mutations,
+    find_mutates,
+    normalize_binary,
+    recursive_delete_targets,
     redirect_targets,
     sed_inplace,
+    sed_script_writes,
     segments,
     strip_comments,
+    strip_wrappers,
     write_targets,
 )
 
@@ -132,8 +137,8 @@ def test_sed_in_place_is_a_write():
 
 def test_cp_counts_destination_only():
     assert write_targets("cp /x/scripts/orchestration_control.py /tmp/x") == ["/tmp/x"]
-    assert copy_destination(argv("cp -t /tmp/dst a b")) == ["/tmp/dst"]
-    assert copy_destination(argv("cp --target-directory=/tmp/dst a")) == ["/tmp/dst"]
+    assert copy_destination(argv("cp -t /tmp/dst a b")) == ["/tmp/dst/a", "/tmp/dst/b"]
+    assert copy_destination(argv("cp --target-directory=/tmp/dst a")) == ["/tmp/dst/a"]
 
 
 def test_env_mutations():
@@ -142,3 +147,128 @@ def test_env_mutations():
     assert env_mutations("env -u HERMES_X cmd") == ["HERMES_X"]
     assert env_mutations("unset A B") == ["A", "B"]
     assert env_mutations("ls -la") == []
+
+
+def test_segments_skip_heredoc_bodies():
+    """A quote or comment character inside a heredoc body is data, not shell syntax."""
+    command = "cat > f <<'EOF'\ndon't\npath = \"C:\\dir\\\"\n# not a comment\nEOF\ngit push"
+    assert segments(command) == ["cat > f <<'EOF'", "git push"]
+    assert strip_comments(command).endswith("EOF\ngit push")
+    assert segments("cat <<-EOF\n\tdon't\n\tEOF\ngit push") == ["cat <<-EOF", "git push"]
+    assert segments("cat << EOF\nunbalanced '\nEOF\ngit push") == ["cat << EOF", "git push"]
+
+
+def test_read_target_handles_quotes_and_escaped_quotes():
+    assert redirect_targets('echo x > "RG"') == ["RG"]
+    assert redirect_targets("echo x > 'RG'") == ["RG"]
+    assert redirect_targets('echo "a\\"" > RG') == ["RG"]
+    assert redirect_targets('echo "a\\"" > "RG"') == ["RG"]
+    assert redirect_targets('echo "say \\"hi\\"" >> RG') == ["RG"]
+
+
+def test_write_targets_evaluates_every_segment_and_strips_wrappers():
+    assert write_targets("true; cp x RG") == ["RG"]
+    assert write_targets("FOO=1 cp x RG") == ["RG"]
+    assert write_targets("env rm -rf src") == ["src"]
+    assert write_targets("command cp x RG") == ["RG"]
+    assert write_targets("(cp x RG)") == ["RG"]
+
+
+def test_write_targets_tee_dd_cp_directory_and_delete_forms():
+    assert write_targets("echo x | tee RG /dev/null") == ["RG"]
+    assert write_targets("tee -a RG /dev/null") == ["RG"]
+    assert write_targets("dd if=x of=RG") == ["RG"]
+    assert write_targets("cp x/role-guard.yaml /root/") == ["/root/role-guard.yaml"]
+    assert write_targets("rm RG") == ["RG"]
+    assert write_targets("unlink RG") == ["RG"]
+    moved = write_targets("mv RG /tmp/q")
+    assert "RG" in moved and "/tmp/q" in moved
+    assert recursive_delete_targets("rm -rf /root/plugins/role-guard") == ["/root/plugins/role-guard"]
+    assert recursive_delete_targets("rm -f RG") == []
+    assert recursive_delete_targets("mv /root/plugins /tmp/q") == ["/root/plugins"]
+
+
+def test_write_targets_sed_in_place_returns_all_files():
+    assert write_targets("sed -i s/a/b/ a.py b.py") == ["a.py", "b.py"]
+    assert write_targets("sed -i '' -e s/a/b/ f.py") == ["f.py"]
+    assert write_targets("sed -n 1,5p f.py") == []
+
+
+def test_strip_wrappers_keywords_grouping_and_exe():
+    assert strip_wrappers(argv("FOO=1 env -i git push")) == ["git", "push"]
+    assert strip_wrappers(argv("command git push")) == ["git", "push"]
+    assert strip_wrappers(argv("time git push")) == ["git", "push"]
+    assert strip_wrappers(argv("(git push)")) == ["git", "push"]
+    assert strip_wrappers(argv("( git push )")) == ["git", "push"]
+    assert strip_wrappers(argv("then git push")) == ["git", "push"]
+    assert strip_wrappers(argv("if true")) == ["true"]
+    assert strip_wrappers(argv("fi")) == []
+    assert normalize_binary("git.exe") == "git"
+    assert normalize_binary("/usr/bin/git.EXE") == "git"
+
+
+def test_find_and_sed_mutation_detection():
+    assert find_mutates(argv("find . -delete")) is True
+    assert find_mutates(argv("find src -exec rm -rf {} +")) is True
+    assert find_mutates(argv("find src -execdir rm {} +")) is True
+    assert find_mutates(argv("find . -ok rm {} ;")) is True
+    assert find_mutates(argv("find . -fprint out")) is True
+    assert find_mutates(argv("find . -name '*.py'")) is False
+    assert sed_script_writes(argv("sed -n 1,5p file")) is False
+    assert sed_script_writes(argv("sed 's/foo/bar/' file")) is False
+    assert sed_script_writes(argv("sed '1w out' file")) is True
+    assert sed_script_writes(argv("sed '1e id' file")) is True
+    assert sed_script_writes(argv("sed -n 's/a/b/w out' file")) is True
+    assert sed_script_writes(argv("sed -n 's/a/b/e' file")) is True
+    assert sed_script_writes(argv("sed '/x/Iw out' file")) is True
+    assert sed_script_writes(argv("sed '/x/Mw out' file")) is True
+
+
+def test_arithmetic_shift_is_not_a_heredoc():
+    assert segments("echo $((1<<2))\ngit push") == ["echo $((1<<2))", "git push"]
+    assert segments("((1<<2))\ngit push") == ["((1<<2))", "git push"]
+    assert segments("echo $((1<<2))\necho x > RG") == ["echo $((1<<2))", "echo x > RG"]
+    assert segments("cat <<EOF\nx\ngit push") == ["cat <<EOF", "x", "git push"]
+
+
+def test_shell_heredoc_body_is_parsed_as_commands():
+    assert segments("bash <<'EOF'\ngit push\nEOF") == ["bash <<'EOF'", "git push"]
+    assert write_targets("sh <<'EOF'\ncp x RG\nEOF") == ["RG"]
+    assert segments("cat <<'EOF'\ngit push\nEOF") == ["cat <<'EOF'"]
+
+
+def test_sed_in_place_option_order_and_copy_destinations():
+    assert sed_inplace(argv("sed -e s/a/b/ -i f")) is True
+    assert sed_inplace(argv("sed s/a/b/ -i f")) is True
+    assert sed_inplace(argv("sed -n 1,5p f")) is False
+    assert write_targets("sed -e s/a/b/ -i RG") == ["RG"]
+    assert copy_destination(argv("cp --target-directory=/tmp/dst x/RG")) == ["/tmp/dst/RG"]
+    assert copy_destination(argv("cp x/RG y /root/")) == ["/root/RG", "/root/y"]
+
+
+def test_double_paren_subshell_is_not_arithmetic_without_double_close():
+    assert segments("((echo a); git push)") == ["((echo a)", "git push)"]
+    assert segments("((echo a) && git push)") == ["((echo a)", "git push)"]
+    assert segments("((echo a)\ngit push)") == ["((echo a)", "git push)"]
+    assert segments("$((echo a); git push)") == ["$((echo a)", "git push)"]
+    assert segments("((echo a); export HERMES_X=1)") == ["((echo a)", "export HERMES_X=1)"]
+    assert write_targets("((echo a); echo x > RG)") == ["RG"]
+    assert write_targets("$((echo a); echo x > RG)") == ["RG"]
+    assert segments("echo $((1<<2))\ngit push") == ["echo $((1<<2))", "git push"]
+
+
+def test_rsync_times_and_clustered_copy_target_options():
+    assert copy_destination(argv("rsync -t src/role-guard.yaml /root/")) == ["/root/role-guard.yaml"]
+    assert copy_destination(argv("cp -vt /root x/RG")) == ["/root/RG"]
+    assert copy_destination(argv("cp -v -t /root x/RG")) == ["/root/RG"]
+
+
+def test_sed_address_flags_on_either_address_detect_writes():
+    assert sed_script_writes(argv("sed '/x/I,/y/w out' f")) is True
+    assert sed_script_writes(argv("sed '1,/y/Iw out' f")) is True
+
+
+def test_shell_heredoc_with_trailing_separator_is_parsed():
+    assert "git push" in segments("bash <<'EOF' || exit 1\ngit push\nEOF")
+    assert "git push" in segments("bash <<'EOF' && exit 1\ngit push\nEOF")
+    assert "git push" in segments("bash <<'EOF'; exit 1\ngit push\nEOF")

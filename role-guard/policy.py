@@ -43,6 +43,370 @@ WRITE_TOOLS = frozenset({"write_file", "patch", "edit_file", "create_file", "app
 #: Tools that run arbitrary code: a read-only role may not use them either, or the
 #: mode is a file-tool formality (``execute_code`` writes anything it likes).
 CODE_TOOLS = frozenset({"execute_code", "browser_exec"})
+#: Host tools that mutate state outside the file-tool path checks. A restricted
+#: role (readonly/docs_only/scratch_only) may only call them when allowed_tools
+#: explicitly lists them.
+NATIVE_MUTATORS = frozenset({"process_manage", "skill_manage", "cronjob_manage"})
+#: Host tools that are read-only or board-neutral and safe for restricted roles.
+KNOWN_SAFE_TOOLS = READ_TOOLS | frozenset(
+    {
+        "kanban_show",
+        "kanban_list",
+        "kanban_attachments",
+        "kanban_create",
+        "kanban_comment",
+        "kanban_heartbeat",
+        "kanban_link",
+        "kanban_block",
+        "kanban_complete",
+        "kanban_request_review",
+        "kanban_request_changes",
+        "kanban_attach",
+        "kanban_attach_url",
+        "todo_list",
+        "tool_search",
+        "tool_describe",
+        "skill_view",
+        "skills_list",
+    }
+)
+MCP_WRITE_WORDS = (
+    "write",
+    "edit",
+    "delete",
+    "remove",
+    "move",
+    "rename",
+    "replace",
+    "insert",
+    "create",
+    "update",
+    "patch",
+    "append",
+    "save",
+    "truncate",
+    "chmod",
+    "mkdir",
+    "copy",
+)
+MCP_SHELL_TOOLS = frozenset(
+    {
+        "terminal",
+        "execute_shell_command",
+        "run_command",
+        "shell",
+        "bash",
+        "execute_command",
+        "run_shell_command",
+        "run_terminal_cmd",
+        "exec",
+    }
+)
+MCP_READ_WORDS = (
+    "read",
+    "list",
+    "search",
+    "grep",
+    "find",
+    "stat",
+    "get",
+    "fetch",
+    "show",
+    "describe",
+    "query",
+    "view",
+    "count",
+    "exists",
+    "info",
+)
+#: Verbs that make an MCP tool something other than a pure read even when its
+#: name also contains a read word (``reply_to_thread``, ``execute_statement``).
+_MCP_ACTION_WORDS = frozenset(
+    {
+        "execute",
+        "exec",
+        "run",
+        "reply",
+        "post",
+        "send",
+        "set",
+        "put",
+        "add",
+        "push",
+        "comment",
+        "react",
+        "upload",
+        "download",
+        "apply",
+        "start",
+        "stop",
+        "kill",
+        "restart",
+        "submit",
+        "trigger",
+        "invoke",
+        "install",
+        "uninstall",
+        "merge",
+        "close",
+        "lock",
+        "unlock",
+        "mark",
+        "assign",
+        "approve",
+        "reject",
+        "forward",
+        "share",
+        "disable",
+        "enable",
+        "reset",
+        "revoke",
+        "grant",
+    }
+)
+SAFE_READ_BINARIES = frozenset({"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"})
+_PATH_KEY_TOKENS = frozenset(
+    {
+        "path",
+        "paths",
+        "file",
+        "files",
+        "filename",
+        "filenames",
+        "filepath",
+        "filepaths",
+        "dir",
+        "dirs",
+        "directory",
+        "directories",
+        "folder",
+        "folders",
+        "uri",
+        "uris",
+        "url",
+        "urls",
+        "src",
+        "source",
+        "sources",
+        "dest",
+        "destination",
+        "destinations",
+        "target",
+        "targets",
+        "from",
+        "to",
+        "location",
+        "locations",
+    }
+)
+_CONTENT_KEY_TOKENS = frozenset({"content", "contents", "text", "data", "body", "bytes", "base64", "script", "command"})
+_PATCH_HEADER = re.compile(r"^\*\*\*\s*(Update\s+File|Add\s+File|Delete\s+File|Move\s+File|Move\s+to):\s*(.+?)\s*$")
+#: Representative paths probed under a recursive delete target so deleting a
+#: parent of a protected control path (e.g. the whole Hermes root) is caught.
+_CONTROL_DESCENDANT_PROBES = (
+    "config.yaml",
+    "SOUL.md",
+    "plugins/role-guard/policy.py",
+    "plugins/worktree-gate/policy.py",
+    "bin/hermes-gate",
+    "scripts/orchestration_control.py",
+)
+_CONTRACT_PARENT_PROBES = (
+    "role-guard.yaml",
+    "worktree-gate.yaml",
+    "orchestration.json",
+)
+#: Absolute protected locations checked against a recursive delete target: a
+#: candidate is hit when it lies at or below the deleted path.
+_ABSOLUTE_PROBE_SUFFIXES = tuple(
+    dict.fromkeys(
+        (
+            *_CONTROL_DESCENDANT_PROBES,
+            *_CONTRACT_PARENT_PROBES,
+            "worktree_gate/policy.py",
+            "kanban/orchestration.json",
+            "bin/orchestration-preflight",
+            "scripts/orchestration_guard.py",
+            "hermes-gate",
+            "orchestration-preflight",
+            "orchestration_control.py",
+        )
+    )
+)
+_NAME_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _name_tokens(name: str) -> list[str]:
+    """Split a tool or argument name on non-alphanumerics and camelCase."""
+    spaced = _NAME_BOUNDARY.sub("_", str(name))
+    return [part.lower() for part in re.split(r"[^A-Za-z0-9]+", spaced) if part]
+
+
+def _is_path_key(key: str) -> bool:
+    tokens = _name_tokens(key)
+    token_set = set(tokens)
+    if not tokens or any(token in _CONTENT_KEY_TOKENS for token in tokens):
+        return False
+    symbolic = token_set & {
+        "name",
+        "symbol",
+        "symbols",
+        "method",
+        "methods",
+        "class",
+        "classes",
+        "function",
+        "functions",
+        "variable",
+        "variables",
+    }
+    filesystem = token_set & {
+        "file",
+        "files",
+        "filename",
+        "filenames",
+        "dir",
+        "dirs",
+        "directory",
+        "directories",
+        "folder",
+        "folders",
+    }
+    if symbolic and not filesystem:
+        # e.g. serena's `name_path` names a symbol, not a filesystem path
+        return False
+    return any(token in _PATH_KEY_TOKENS for token in tokens)
+
+
+def tool_kind(tool_name: str) -> tuple[str, str]:
+    """Classify a host or ``mcp__<server>__<tool>`` tool by its suffix."""
+    if not tool_name.startswith("mcp__"):
+        if tool_name == "terminal":
+            return "shell", tool_name
+        if tool_name in WRITE_TOOLS:
+            return "write", tool_name
+        if tool_name in READ_TOOLS:
+            return "read", tool_name
+        return "host", tool_name
+    parts = tool_name.split("__", 2)
+    suffix = parts[2] if len(parts) == 3 else tool_name
+    tokens = _name_tokens(suffix)
+    token_set = set(tokens)
+    if (
+        suffix in MCP_SHELL_TOOLS
+        or bool(token_set & {"shell", "terminal", "bash", "zsh", "cmd"})
+        or ("command" in token_set and bool(token_set & {"execute", "run", "exec"}))
+    ):
+        return "shell", suffix
+    if suffix in WRITE_TOOLS or bool(token_set & set(MCP_WRITE_WORDS)):
+        return "write", suffix
+    if token_set & _MCP_ACTION_WORDS:
+        return "write", suffix
+    if tokens and tokens[0] in MCP_READ_WORDS and not (token_set & (set(MCP_WRITE_WORDS) | _MCP_ACTION_WORDS)):
+        return "read", suffix
+    return "mcp", suffix
+
+
+def _command_arg(args: Mapping[str, Any]) -> str:
+    for key in ("command", "cmd", "shell_command", "script"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+_DIR_ARG_KEYS = ("workdir", "cwd", "working_directory")
+
+
+def _dir_args(args: Mapping[str, Any], keys: Sequence[str] = _DIR_ARG_KEYS) -> list[str]:
+    values: list[str] = []
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip() and value.strip() not in values:
+            values.append(value.strip())
+    return values
+
+
+def _workdir_arg(args: Mapping[str, Any]) -> str:
+    values = _dir_args(args)
+    return values[0] if values else ""
+
+
+def _path_args(args: Mapping[str, Any]) -> list[str]:
+    """Collect path-like argument values, including nested ones."""
+    collected: list[str] = []
+
+    def extract(value: Any) -> None:
+        if isinstance(value, str):
+            if value:
+                collected.append(value)
+        elif isinstance(value, Mapping):
+            for key, item in value.items():
+                if _is_path_key(str(key)):
+                    extract(item)
+                else:
+                    dive(item)
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                extract(item)
+
+    def dive(value: Any) -> None:
+        if isinstance(value, Mapping):
+            visit(value)
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                dive(item)
+
+    def visit(mapping: Mapping[str, Any]) -> None:
+        for key, value in mapping.items():
+            if _is_path_key(str(key)):
+                extract(value)
+            else:
+                dive(value)
+
+    visit(args)
+    result: list[str] = []
+    for path in collected:
+        if path not in result:
+            result.append(path)
+    return result
+
+
+def _patch_paths(text: str) -> list[str]:
+    paths: list[str] = []
+    for line in text.splitlines():
+        match = _PATCH_HEADER.match(line)
+        if not match:
+            continue
+        kind = " ".join(match.group(1).split())
+        value = match.group(2).strip()
+        candidates = re.split(r"\s*->\s*", value, maxsplit=1) if kind == "Move File" else [value]
+        for candidate in candidates:
+            path = candidate.strip()
+            if path and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _git_mutating_options(tokens: Sequence[str]) -> bool:
+    """True when a git argv carries an option that can write or run a program."""
+    for token in tokens[1:]:
+        if token == "--":
+            break
+        if token.startswith("--output") or token == "--ext-diff":
+            return True
+        if token == "--config-env" or token.startswith("--config-env="):
+            return True
+        if token == "-c" or (token.startswith("-c") and not token.startswith("--")):
+            return True
+    return False
+
+
+def _requires_write_target(tool_name: str) -> bool:
+    kind, suffix = tool_kind(tool_name)
+    return tool_name in WRITE_TOOLS or (kind == "write" and suffix in WRITE_TOOLS)
+
+
 READ_ONLY_GIT = frozenset(
     {
         "status",
@@ -80,12 +444,11 @@ def git_subcommand(tokens: Sequence[str]) -> str:
 
     Shell text is not a sandbox escape hatch: ``FOO=1 git push`` and
     ``git -c foo=bar push`` are the same push as ``git push``, so the parse skips
-    env-assignment prefixes and global options before reading the subcommand.
+    assignments, wrappers, grouping, shell keywords, ``.exe`` suffixes and global
+    options before reading the subcommand.
     """
-    argv = list(tokens)
-    while argv and _ENV_ASSIGNMENT.match(argv[0]):
-        argv.pop(0)
-    if not argv or os.path.basename(argv[0]) != "git":
+    argv = sh.strip_wrappers(list(tokens))
+    if not argv or sh.normalize_binary(argv[0]) != "git":
         return ""
     index = 1
     while index < len(argv):
@@ -142,7 +505,16 @@ DEFAULT_CONTROL_CODE = (
 MODE_RANK = {"readonly": 0, "docs_only": 1, "rw": 2}
 ROLE_MODES = frozenset(MODE_RANK)
 ROLE_KEYS = frozenset(
-    {"profiles", "mode", "write_globs", "scratch_only", "allow_push", "worktree_boundary", "allowed_runners"}
+    {
+        "profiles",
+        "mode",
+        "write_globs",
+        "scratch_only",
+        "allow_push",
+        "worktree_boundary",
+        "allowed_runners",
+        "allowed_tools",
+    }
 )
 OVERRIDE_KEYS = frozenset({"mode", "allow_push"})
 UNMAPPED_POLICIES = frozenset({"deny", "legacy", "warn"})
@@ -209,6 +581,7 @@ class Role:
     allow_push: bool = False
     worktree_boundary: bool = True
     allowed_runners: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    allowed_tools: tuple[str, ...] = ()
     #: True for the deprecated implicit-worker fallback: it can write like an rw
     #: role but is not a code-writing role, so symbol mutators stay closed.
     implicit: bool = False
@@ -251,14 +624,54 @@ def _flag(value: Any, field_name: str, errors: list[ConfigError]) -> bool | None
     return None
 
 
-def _runners(value: Any) -> Mapping[str, Sequence[str]]:
+def _runners(
+    value: Any,
+    field_name: str = "allowed_runners",
+    errors: list[ConfigError] | None = None,
+) -> Mapping[str, Sequence[str]]:
+    """Compile and validate an allowed_runners mapping; malformed shapes fail closed."""
+    if value is None:
+        return {}
+    if errors is None:
+        errors = []
     if not isinstance(value, Mapping):
+        errors.append(
+            ConfigError(
+                "CONFIG_INVALID",
+                f"{field_name} must be a mapping of binary -> list of subcommands, not {value!r}.",
+            )
+        )
         return {}
     compiled: dict[str, Sequence[str]] = {}
     for binary, subcommands in value.items():
-        name = str(binary).strip()
-        if name:
-            compiled[name] = _str_tuple(subcommands) or ("*",)
+        if not isinstance(binary, str) or not binary.strip():
+            errors.append(ConfigError("CONFIG_INVALID", f"{field_name} has an invalid binary name {binary!r}."))
+            continue
+        name = binary.strip()
+        if isinstance(subcommands, str) or not isinstance(subcommands, Sequence):
+            errors.append(
+                ConfigError(
+                    "CONFIG_INVALID",
+                    f"{field_name}.{name} must be a list of subcommand names, not {subcommands!r}.",
+                )
+            )
+            continue
+        items: list[str] = []
+        invalid: Any = None
+        for item in subcommands:
+            if not isinstance(item, str) or not item.strip():
+                invalid = item
+                break
+            items.append(item.strip())
+        if invalid is not None:
+            errors.append(
+                ConfigError(
+                    "CONFIG_INVALID",
+                    f"{field_name}.{name} must contain non-empty strings, not {invalid!r}.",
+                )
+            )
+            continue
+        compiled[name] = tuple(items)
     return compiled
 
 
@@ -488,7 +901,8 @@ class Config:
                 scratch_only=bool(scratch_only),
                 allow_push=bool(allow_push),
                 worktree_boundary=True if worktree_boundary is None else worktree_boundary,
-                allowed_runners=_runners(spec.get("allowed_runners")),
+                allowed_runners=_runners(spec.get("allowed_runners"), f"roles.{name}.allowed_runners", errors),
+                allowed_tools=_str_list(spec.get("allowed_tools"), f"roles.{name}.allowed_tools", errors),
             )
         return compiled
 
@@ -500,7 +914,9 @@ class Config:
             for setting in spec.get("from_settings", ()):
                 field_name = LEGACY_SETTING_FIELDS[setting]
                 value = getattr(self, setting, None)
-                extra[field_name] = _str_tuple(value) if field_name == "write_globs" else _runners(value)
+                extra[field_name] = (
+                    _str_tuple(value) if field_name == "write_globs" else _runners(value, setting, errors)
+                )
             compiled[name] = Role(
                 name=name,
                 mode=str(spec["mode"]),
@@ -679,6 +1095,7 @@ class Policy:
         self.config = config
         self.root = Path(root) if root else hermes_root()
         self.env = dict(os.environ if env is None else env)
+        self._root_canonical = self._canonical_path(str(self.root))
         self._always = self._compile(config.always_control_patterns, "always_control_patterns")
         self._worker = self._compile(config.worker_control_patterns, "worker_control_patterns")
         self._code = self._compile(config.protected_control_code_patterns, "protected_control_code_patterns")
@@ -702,14 +1119,77 @@ class Policy:
             return {}
         return data if isinstance(data, Mapping) else {}
 
+    def _home_dir(self) -> str:
+        for key in ("HOME", "USERPROFILE"):
+            value = self.env.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        drive = self.env.get("HOMEDRIVE", "") or ""
+        tail = self.env.get("HOMEPATH", "") or ""
+        if drive or tail:
+            return drive + tail
+        return str(Path.home())
+
+    def _expand_user(self, text: str) -> str:
+        if text == "~":
+            return self._home_dir()
+        if text.startswith(("~/", "~\\")):
+            return self._home_dir().rstrip("/\\") + text[1:]
+        return text
+
+    def _windows_drive_prefix(self, text: str) -> str:
+        if _PATH is not ntpath:
+            return text
+        match = re.match(r"^/(?:cygdrive/)?([A-Za-z])(?:/(.*))?$", text)
+        if not match:
+            return text
+        drive = match.group(1).upper()
+        rest = match.group(2)
+        return f"{drive}:/{rest}" if rest is not None else f"{drive}:/"
+
+    def _canonical_path(self, value: str, base: str | None = None) -> str:
+        """One canonicaliser for reads and writes: ~/$VAR/MSYS, joins, then links."""
+        text = str(value).strip()
+        if not text:
+            return ""
+        if text[:7].lower() == "file://":
+            text = text[7:]
+            if text.lower().startswith("localhost/"):
+                text = text[len("localhost") :]
+            if _PATH is ntpath:
+                drive_match = re.match(r"^/([A-Za-z]:/.*)$", text)
+                if drive_match:
+                    text = drive_match.group(1)
+            if not text:
+                return ""
+        text = self._expand_shell_env(text)
+        text = self._expand_user(text)
+        if _PATH is ntpath:
+            text = self._windows_drive_prefix(text)
+            if not _PATH.isabs(text) and not re.match(r"^[A-Za-z]:", text):
+                anchor = base or os.getcwd()
+                if _PATH is ntpath and base and not _PATH.isabs(anchor) and not re.match(r"^[A-Za-z]:", anchor):
+                    anchor = _PATH.join(os.getcwd(), anchor)
+                text = _PATH.join(anchor, text)
+            canonical = _norm(text)
+            if os.name == "nt":
+                canonical = _norm(os.path.realpath(canonical))
+            return canonical
+        if not _PATH.isabs(text):
+            anchor = base or os.getcwd()
+            if not _PATH.isabs(anchor):
+                anchor = _PATH.join(os.getcwd(), anchor)
+            text = _PATH.join(anchor, text)
+        return _norm(_PATH.realpath(text))
+
     def _canonical_key_path(self, path: str) -> str | None:
         text = str(path).strip()
         if not text:
             return None
-        return _norm(_PATH.abspath(_PATH.expanduser(text)))
+        return self._canonical_path(text)
 
     def _read_path(self, value: str) -> str:
-        return _norm(_PATH.abspath(_PATH.expanduser(value)))
+        return self._canonical_path(value)
 
     _SHELL_ENV_VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 
@@ -720,22 +1200,46 @@ class Policy:
 
         return self._SHELL_ENV_VAR.sub(replace, token)
 
-    def _shell_key_read(self, command: str, args: Mapping[str, Any]) -> str | None:
-        raw_workdir = args.get("workdir")
-        if isinstance(raw_workdir, str) and raw_workdir.strip():
-            workdir = self._read_path(raw_workdir.strip())
+    def _explicit_dir_args(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
+        """Directory arguments the tool may honour, canonicalised."""
+        if tool_name == "terminal":
+            keys: tuple[str, ...] = ("workdir",)
+        elif tool_name.startswith("mcp__"):
+            keys = _DIR_ARG_KEYS
         else:
-            workdir = _norm(_PATH.abspath(os.getcwd()))
+            keys = ()
+        result: list[str] = []
+        for raw in _dir_args(args, keys):
+            canonical = self._canonical_path(raw)
+            if canonical and canonical not in result:
+                result.append(canonical)
+        return result
+
+    def _directory_bases(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
+        """Directory bases relative path arguments may resolve against for this tool."""
+        process = self._canonical_path(os.getcwd())
+        explicit = self._explicit_dir_args(tool_name, args)
+        # security: terminal replaces the process directory with `workdir`, while
+        # security: MCP servers may honour any given directory, so check both bases.
+        if tool_name == "terminal":
+            return explicit[:1] or ([process] if process else [])
+        bases = [process] if process else []
+        for directory in explicit:
+            if directory not in bases:
+                bases.append(directory)
+        return bases
+
+    def _shell_key_read(self, command: str, bases: Sequence[str]) -> str | None:
         for tokens in sh.commands(command, windows=_PATH is ntpath):
             index = 0
             while index < len(tokens) and _ENV_ASSIGNMENT.match(tokens[index]):
                 index += 1
             if index >= len(tokens):
                 continue
-            if _PATH.basename(tokens[index]) in GATE_BINARIES:
+            if sh.normalize_binary(tokens[index]) in GATE_BINARIES:
                 continue
             for token in tokens[index + 1 :]:
-                if token in {">", ">>", "&>", "<", "<<"}:
+                if token in {">", ">>", "&>", "<", "<<", "<<<"}:
                     continue
                 candidate = token
                 if token.startswith("-"):
@@ -744,12 +1248,12 @@ class Policy:
                     candidate = token.split("=", 1)[1]
                     if not candidate:
                         continue
-                expanded = self._expand_shell_env(candidate)
-                if not expanded:
+                if not candidate:
                     continue
-                resolved = expanded if _PATH.isabs(expanded) else _PATH.join(workdir, expanded)
-                if self._match(self._key_read, self._read_path(resolved)):
-                    return token
+                for base in bases:
+                    resolved = self._canonical_path(candidate, base=base)
+                    if resolved and self._match(self._key_read, resolved):
+                        return token
         return None
 
     def _protected_key_paths(self) -> tuple[str, ...]:
@@ -786,7 +1290,7 @@ class Policy:
         of raising: raising here means ``register()`` never installs the hook and the
         guard silently disappears, which is the exact opposite of failing closed.
         """
-        root = re.escape(_norm(str(self.root)))
+        root = re.escape(_norm(self._root_canonical))
         flags = re.IGNORECASE if _PATH is ntpath else 0
         compiled: list[re.Pattern[str]] = []
         for pattern in patterns:
@@ -812,14 +1316,16 @@ class Policy:
         ):
             if extra:
                 roots.append(extra)
-        return tuple(_norm(r) for r in roots if r)
+        return tuple(self._canonical_path(r) for r in roots if r)
 
     def in_scratch(self, path: str) -> bool:
         return any(_under(path, root) for root in self.scratch_roots())
 
     def in_workspace(self, path: str) -> bool:
         workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
-        return bool(workspace) and _under(path, workspace)
+        if not workspace:
+            return False
+        return _under(path, self._canonical_path(workspace))
 
     def is_operator(self, profile: str) -> bool:
         return profile in self.config.operator_profiles
@@ -858,27 +1364,136 @@ class Policy:
                 return pattern.pattern
         return ""
 
-    def _control_hit(self, path: str, patterns: Iterable[re.Pattern[str]]) -> str:
+    def _probe_roots(self) -> list[str]:
+        bases = [self._root_canonical]
+        hermes_home = self.env.get("HERMES_HOME", "")
+        home_canonical = self._canonical_path(hermes_home) if hermes_home else ""
+        if home_canonical and home_canonical not in bases:
+            bases.append(home_canonical)
+        names: set[str] = {*self.config.profile_roles, *self.config.operator_profiles}
+        if hermes_home:
+            parts = hermes_home.replace("\\", "/").split("/")
+            if "profiles" in parts:
+                index = parts.index("profiles")
+                if index + 1 < len(parts) and parts[index + 1]:
+                    names.add(parts[index + 1])
+        try:
+            with os.scandir(_PATH.join(self._root_canonical, "profiles")) as entries:
+                for entry in entries:
+                    if entry.is_dir():
+                        names.add(entry.name)
+        except OSError:
+            pass
+        for name in sorted(names):
+            if not name or "/" in name or "\\" in name or name in {".", ".."}:
+                continue
+            candidate = _norm(_PATH.join(self._root_canonical, "profiles", name))
+            if candidate not in bases:
+                bases.append(candidate)
+        return bases
+
+    def _recursive_parent_hit(self, path: str, patterns: Iterable[re.Pattern[str]]) -> str:
+        """A protected path at or below a recursive delete/move target."""
+        bases = self._probe_roots()
+        for base in bases:
+            for suffix in _ABSOLUTE_PROBE_SUFFIXES:
+                candidate = _norm(_PATH.join(base, suffix))
+                if _under(candidate, path):
+                    hit = self._match(patterns, candidate)
+                    if hit:
+                        return hit
+        for base in bases:
+            kanban = _norm(_PATH.join(base, "kanban"))
+            if _under(path, kanban):
+                for suffix in ("orchestration.json", "boards/board/orchestration.json"):
+                    candidate = _norm(_PATH.join(path, suffix))
+                    hit = self._match(patterns, candidate)
+                    if hit:
+                        return hit
+        return ""
+
+    def _control_hit(self, path: str, patterns: Iterable[re.Pattern[str]], recursive: bool = False) -> str:
         if self.in_scratch(path) or self.in_workspace(path):
             return ""
-        if not _under(path, str(self.root)) and not _under(path, self.env.get("HERMES_HOME", "")):
+        if recursive:
+            hit = self._recursive_parent_hit(path, patterns)
+            if hit:
+                return hit
+        hermes_home = self.env.get("HERMES_HOME", "")
+        home_canonical = self._canonical_path(hermes_home) if hermes_home else ""
+        if not _under(path, self._root_canonical) and not (home_canonical and _under(path, home_canonical)):
             return ""
-        return self._match(patterns, path)
+        hit = self._match(patterns, path)
+        if hit:
+            return hit
+        if recursive:
+            probes = list(_CONTROL_DESCENDANT_PROBES)
+            if _under(path, self._root_canonical):
+                rel = _norm(_PATH.relpath(path, self._root_canonical))
+                parts = [part for part in rel.split("/") if part not in ("", ".")]
+                if parts == ["profiles"] or (len(parts) == 2 and parts[0] == "profiles"):
+                    probes.extend(_CONTRACT_PARENT_PROBES)
+            for suffix in probes:
+                candidate = _norm(_PATH.join(path, suffix))
+                hit = self._match(patterns, candidate)
+                if hit:
+                    return hit
+            if os.path.exists(_PATH.join(path, "worktree_gate")):
+                candidate = _norm(_PATH.join(path, "worktree_gate", "policy.py"))
+                hit = self._match(patterns, candidate)
+                if hit:
+                    return hit
+        return ""
+
+    def _write_entries(self, tool_name: str, args: Mapping[str, Any]) -> list[tuple[str, bool]]:
+        """Every write path for a call, as (canonical path, recursive-delete) pairs."""
+        kind, _suffix = tool_kind(tool_name)
+        bases = self._directory_bases(tool_name, args)
+        entries: list[tuple[str, bool]] = []
+
+        def add(path: str, recursive: bool = False) -> None:
+            if not path:
+                return
+            for index, (existing, _rec) in enumerate(entries):
+                if existing == path:
+                    if recursive:
+                        entries[index] = (existing, True)
+                    return
+            entries.append((path, recursive))
+
+        if tool_name in WRITE_TOOLS or kind == "write":
+            raw_paths = _path_args(args)
+            for key in ("patch", "input"):
+                body = args.get(key)
+                if isinstance(body, str):
+                    raw_paths.extend(_patch_paths(body))
+            for raw in raw_paths:
+                for base in bases:
+                    add(self._canonical_path(raw, base=base))
+            return entries
+        if tool_name == "terminal" or kind == "shell":
+            command = _command_arg(args)
+            if not command:
+                return entries
+            windows = _PATH is ntpath
+
+            def resolve_directory(raw: str) -> bool:
+                for base in bases:
+                    canonical = self._canonical_path(raw, base=base)
+                    if canonical and os.path.isdir(canonical):
+                        return True
+                return False
+
+            for target in sh.write_targets(command, windows=windows, is_directory=resolve_directory):
+                for base in bases:
+                    add(self._canonical_path(target, base=base))
+            for target in sh.recursive_delete_targets(command, windows=windows):
+                for base in bases:
+                    add(self._canonical_path(target, base=base), recursive=True)
+        return entries
 
     def _write_paths(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
-        paths: list[str] = []
-        if tool_name in WRITE_TOOLS:
-            for key in ("path", "file_path", "target"):
-                value = args.get(key)
-                if isinstance(value, str) and value:
-                    paths.append(value)
-            return [_norm(_PATH.abspath(p)) for p in paths]
-        command = args.get("command")
-        if tool_name == "terminal" and isinstance(command, str):
-            workdir = args.get("workdir") or os.getcwd()
-            for target in sh.write_targets(command):
-                paths.append(target if _PATH.isabs(target) else _PATH.join(str(workdir), target))
-        return [_norm(_PATH.abspath(p)) for p in paths]
+        return [path for path, _recursive in self._write_entries(tool_name, args)]
 
     def _effective(self, role: Role, profile: str) -> tuple[str, bool]:
         """Apply a profile's (tightening-only) override on top of its role."""
@@ -895,52 +1510,78 @@ class Policy:
         profile: str,
         role: Role | None = None,
     ) -> Decision:
-        command = args.get("command") if tool_name == "terminal" else None
-        command = command if isinstance(command, str) else ""
+        kind, _suffix = tool_kind(tool_name)
+        shell_call = tool_name == "terminal" or kind == "shell"
+        command = _command_arg(args) if shell_call else ""
+        windows = _PATH is ntpath
+        entries = self._write_entries(tool_name, args)
+        if _requires_write_target(tool_name) and not entries:
+            return _deny(
+                "UNKNOWN_WRITE_TARGET",
+                f"{tool_name} has no recognisable target path, so the guard cannot check what it writes.",
+            )
 
-        for tokens in sh.commands(command):
-            binary = os.path.basename(tokens[0])
-            if binary in GATE_BINARIES:
-                for gated in self.config.operator_only_commands:
-                    if gated in tokens:
-                        return _deny(
-                            "OPERATOR_ACTION",
-                            f"{gated!r} is operator-only; agent profiles (including {profile}) may not run it.",
-                        )
-        if tool_name == "terminal" and "approve-merge" in command and any(name in command for name in GATE_BINARIES):
-            return _deny("OPERATOR_ACTION", "approve-merge requires human attestation on /dev/tty.")
+        if shell_call:
+            for tokens in sh.commands(command, windows=windows):
+                binary = sh.normalize_binary(tokens[0])
+                if binary in GATE_BINARIES:
+                    for gated in self.config.operator_only_commands:
+                        if gated in tokens:
+                            return _deny(
+                                "OPERATOR_ACTION",
+                                f"{gated!r} is operator-only; agent profiles (including {profile}) may not run it.",
+                            )
+            if "approve-merge" in command and any(name in command for name in GATE_BINARIES):
+                return _deny("OPERATOR_ACTION", "approve-merge requires human attestation on /dev/tty.")
 
-        for segment in sh.segments(command):
-            for name in sh.env_mutations(segment):
-                for pattern in self._env:
-                    if re.fullmatch(pattern, name):
-                        return _deny(
-                            "ENV_OVERRIDE",
-                            f"setting/unsetting {name} is blocked: it can disable the guard or redirect presets.",
-                        )
+            for segment in sh.segments(command):
+                for name in sh.env_mutations(segment):
+                    for pattern in self._env:
+                        if re.fullmatch(pattern, name):
+                            return _deny(
+                                "ENV_OVERRIDE",
+                                f"setting/unsetting {name} is blocked: it can disable the guard or redirect presets.",
+                            )
 
-        if tool_name == "terminal":
             db_write = re.search(r"\bsqlite3\b.*\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b", command, re.I)
             joined = " ".join(sh.segments(command))
             if db_write and self._match(self._db, joined):
                 return _deny("DB_WRITE", "kanban database is read-only for agents; use the kanban CLI or hooks.")
 
-        for path in self._write_paths(tool_name, args):
-            hit = self._control_hit(path, self._always)
+        for path, recursive in entries:
+            if self._match(self._read, path):
+                return _deny("READ_BLOCKED", f"{path} matches protected_read_patterns.")
+            hit = self._control_hit(path, self._always, recursive)
             if hit:
                 return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
-            hit = self._control_hit(path, self._code)
+            hit = self._control_hit(path, self._code, recursive)
             if hit:
                 return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
 
-        if tool_name in READ_TOOLS:
-            for key in ("path", "file_path"):
-                value = args.get(key)
-                if isinstance(value, str) and self._match(self._read, self._read_path(value)):
-                    return _deny("READ_BLOCKED", f"{value} matches protected_read_patterns.")
+        if tool_name in READ_TOOLS or kind in ("read", "mcp"):
+            bases = self._directory_bases(tool_name, args)
+            for raw in _path_args(args):
+                for base in bases:
+                    path = self._canonical_path(raw, base=base)
+                    if self._match(self._read, path):
+                        return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
+                    if kind != "mcp":
+                        continue
+                    # security: an unrecognised MCP suffix gets no write kind, so every
+                    # security: path-like argument still faces the tier-1 contract checks.
+                    hit = self._control_hit(path, self._always)
+                    if hit:
+                        return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
+                    hit = self._control_hit(path, self._code)
+                    if hit:
+                        return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
+                    if role is not None:
+                        hit = self._control_hit(path, self._worker)
+                        if hit:
+                            return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
 
-        if tool_name == "terminal":
-            shell_hit = self._shell_key_read(command, args)
+        if shell_call:
+            shell_hit = self._shell_key_read(command, self._directory_bases(tool_name, args))
             if shell_hit:
                 return _deny("READ_BLOCKED", f"{shell_hit} is a protected receipt key path.")
 
@@ -950,17 +1591,12 @@ class Policy:
                 if title.startswith(prefix):
                     return _deny("TITLE_GATED", f"task titles starting with {prefix!r} are operator-only.")
 
-        if (
-            tool_name == "terminal"
-            and self.config.enforce_worktree_boundary
-            and role is not None
-            and role.worktree_boundary
-        ):
-            workdir = args.get("workdir")
-            if isinstance(workdir, str) and workdir and not self.in_workspace(workdir):
-                return _deny("WORKSPACE_ESCAPE", f"{profile} workdir must stay inside HERMES_KANBAN_WORKSPACE.")
+        if shell_call and self.config.enforce_worktree_boundary and role is not None and role.worktree_boundary:
+            for directory in self._explicit_dir_args(tool_name, args):
+                if not self.in_workspace(directory):
+                    return _deny("WORKSPACE_ESCAPE", f"{profile} workdir must stay inside HERMES_KANBAN_WORKSPACE.")
 
-        if role is not None and role.allowed_runners and tool_name == "terminal":
+        if role is not None and role.allowed_runners and shell_call:
             runner_denial = self._runner_check(command, role, profile)
             if runner_denial:
                 return runner_denial
@@ -968,8 +1604,9 @@ class Policy:
 
     def _runner_check(self, command: str, role: Role, profile: str) -> Decision | None:
         allowed = role.allowed_runners
-        for tokens in sh.commands(command):
-            binary = os.path.basename(tokens[0])
+        windows = _PATH is ntpath
+        for tokens in sh.commands(command, windows=windows):
+            binary = sh.normalize_binary(tokens[0])
             git_sub = git_subcommand(tokens)
             if git_sub:
                 if git_sub == "push" and role.allow_push:
@@ -979,8 +1616,18 @@ class Policy:
                         "RUNNER_DENIED",
                         f"{profile} role {role.name!r} may only run read-only git subcommands, not {git_sub!r}.",
                     )
+                if _git_mutating_options(tokens):
+                    return _deny(
+                        "RUNNER_DENIED",
+                        f"{profile} role {role.name!r} may not pass write-capable git options.",
+                    )
                 continue
             if binary == "git":  # `git --version`: no subcommand, nothing to write with
+                if _git_mutating_options(tokens):
+                    return _deny(
+                        "RUNNER_DENIED",
+                        f"{profile} role {role.name!r} may not pass write-capable git options.",
+                    )
                 continue
             if binary in allowed:
                 subcommands = tuple(allowed[binary])
@@ -993,25 +1640,99 @@ class Policy:
                 if "*" in subcommands or sub in subcommands:
                     continue
                 return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} may not run {binary} {sub!r}.")
-            if binary in {"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"}:
-                if sh.redirect_targets(command) or sh.write_targets(command):
+            if binary in SAFE_READ_BINARIES:
+                if (
+                    sh.write_targets(command, windows=windows)
+                    or sh.redirect_targets(command)
+                    or sh.find_mutates(tokens)
+                    or sh.sed_script_writes(tokens)
+                ):
                     return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} shell must stay read-only.")
                 continue
             return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} may not run {binary!r}.")
         return None
 
     # -------------------------------------------------------------- tier two
+    def _tool_allowed(self, role: Role, tool_name: str, suffix: str = "") -> bool:
+        candidates = {tool_name}
+        if suffix:
+            candidates.add(suffix)
+        return any(fnmatch.fnmatch(candidate, pattern) for pattern in role.allowed_tools for candidate in candidates)
+
+    def _check_role_paths(
+        self,
+        entries: list[tuple[str, bool]],
+        mode: str,
+        role: Role,
+        profile: str,
+        args: Mapping[str, Any],
+        *,
+        shell: bool,
+        tool_name: str,
+    ) -> Decision | None:
+        paths = [path for path, _recursive in entries]
+        workdir_raw = _workdir_arg(args)
+        if tool_name == "terminal":
+            terminal_dirs = _dir_args(args, ("workdir",))
+            workdir_raw = terminal_dirs[0] if terminal_dirs else ""
+        workdir = self._canonical_path(workdir_raw) if workdir_raw else self._canonical_path(os.getcwd())
+        if mode == "readonly":
+            if shell:
+                return _deny(
+                    "READONLY_WRITE",
+                    f"{profile} role {role.name!r} is read-only: the command writes to the filesystem.",
+                )
+            return _deny("READONLY_PROFILE", f"{profile} role {role.name!r} does not write files.")
+        if mode == "docs_only":
+            globs = list(role.write_globs)
+            for path in paths:
+                rel = os.path.relpath(path, workdir)
+                if not any(fnmatch.fnmatch(rel, glob) for glob in globs):
+                    return _deny("DOCS_ONLY", f"{profile} role {role.name!r} may only write {globs}, not {rel}.")
+        if role.scratch_only:
+            for path in paths:
+                if not self.in_scratch(path):
+                    return _deny(
+                        "SCRATCH_ONLY",
+                        f"{profile} role {role.name!r} may only write under scratch roots, not {path}.",
+                    )
+        if role.worktree_boundary and self.config.enforce_worktree_boundary:
+            workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
+            workspace_canonical = self._canonical_path(workspace) if workspace else ""
+            if workspace_canonical:
+                for path in paths:
+                    if not _under(path, workspace_canonical):
+                        return _deny("WORKSPACE_ESCAPE", f"{profile} may only write inside HERMES_KANBAN_WORKSPACE.")
+        for path, recursive in entries:
+            hit = self._control_hit(path, self._worker, recursive)
+            if hit:
+                return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
+        return None
+
     def role_rules(self, tool_name: str, args: Mapping[str, Any], role: Role, profile: str) -> Decision:
         mode, allow_push = self._effective(role, profile)
+        kind, suffix = tool_kind(tool_name)
 
-        if tool_name in READ_TOOLS:
+        if tool_name in READ_TOOLS or kind == "read":
             return Decision()
 
-        if tool_name in CODE_TOOLS and mode == "readonly":
-            return _deny(
-                "READONLY_PROFILE",
-                f"{profile} role {role.name!r} runs no arbitrary code; {tool_name} can write anything.",
-            )
+        if tool_name in CODE_TOOLS:
+            if mode == "readonly":
+                return _deny(
+                    "READONLY_PROFILE",
+                    f"{profile} role {role.name!r} runs no arbitrary code; {tool_name} can write anything.",
+                )
+            if mode == "docs_only":
+                return _deny(
+                    "DOCS_ONLY",
+                    f"{profile} role {role.name!r} may only write docs; {tool_name} can write anything.",
+                )
+            if role.scratch_only:
+                return _deny(
+                    "SCRATCH_ONLY",
+                    f"{profile} role {role.name!r} may only write scratch; {tool_name} can write anything.",
+                )
+            return Decision()
 
         if SERENA_MUTATORS.search(tool_name) and (mode != "rw" or role.scratch_only or role.implicit):
             return _deny(
@@ -1019,55 +1740,29 @@ class Policy:
                 f"{profile} role {role.name!r} never edits code; serena write tools need a code-writing role.",
             )
 
-        if tool_name in WRITE_TOOLS:
-            paths = self._write_paths(tool_name, args)
-            if mode == "readonly":
-                return _deny("READONLY_PROFILE", f"{profile} role {role.name!r} does not write files.")
-            if mode == "docs_only":
-                for path in paths:
-                    rel = os.path.relpath(path, args.get("workdir") or os.getcwd())
-                    globs = list(role.write_globs)
-                    if not any(fnmatch.fnmatch(rel, glob) for glob in globs):
-                        return _deny("DOCS_ONLY", f"{profile} role {role.name!r} may only write {globs}, not {rel}.")
-            if role.scratch_only:
-                for path in paths:
-                    if not self.in_scratch(path):
-                        return _deny(
-                            "SCRATCH_ONLY",
-                            f"{profile} role {role.name!r} may only write under scratch roots, not {path}.",
-                        )
-            if role.worktree_boundary and self.config.enforce_worktree_boundary:
-                workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
-                for path in paths:
-                    if workspace and not _under(path, workspace):
-                        return _deny("WORKSPACE_ESCAPE", f"{profile} may only write inside HERMES_KANBAN_WORKSPACE.")
-            for path in paths:
-                hit = self._control_hit(path, self._worker)
-                if hit:
-                    return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
-            return Decision()
-
-        if tool_name == "terminal":
-            command = str(args.get("command") or "")
-            for tokens in sh.commands(command):
+        if tool_name == "terminal" or kind == "shell":
+            command = _command_arg(args)
+            windows = _PATH is ntpath
+            for tokens in sh.commands(command, windows=windows):
                 if git_subcommand(tokens) == "push" and not allow_push:
                     return _deny(
                         "PUSH_BLOCKED", f"{profile} role {role.name!r} does not push; integration is an operator step."
                     )
             if role.scratch_only:
-                workdir = args.get("workdir")
-                if isinstance(workdir, str) and workdir and not self.in_scratch(os.path.abspath(workdir)):
-                    return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
+                for directory in self._explicit_dir_args(tool_name, args):
+                    if not self.in_scratch(directory):
+                        return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
+            entries = self._write_entries(tool_name, args)
             if mode == "readonly":
                 # Tier 2 is the only place that knows the mode, so the shell has to be
                 # checked here too: `echo x > file` writes exactly like write_file does.
-                if sh.write_targets(command) or sh.redirect_targets(command):
+                if entries or sh.redirect_targets(command):
                     return _deny(
                         "READONLY_WRITE",
                         f"{profile} role {role.name!r} is read-only: the command writes to the filesystem.",
                     )
-                for tokens in sh.commands(command):
-                    binary = os.path.basename(tokens[0])
+                for tokens in sh.commands(command, windows=windows):
+                    binary = sh.normalize_binary(tokens[0])
                     if binary in DESTRUCTIVE_BINARIES:
                         return _deny(
                             "READONLY_WRITE",
@@ -1079,7 +1774,78 @@ class Policy:
                             "RUNNER_DENIED",
                             f"{profile} role {role.name!r} is read-only: `git {sub}` writes to the repository.",
                         )
+                    if _git_mutating_options(tokens):
+                        return _deny(
+                            "RUNNER_DENIED",
+                            f"{profile} role {role.name!r} may not pass write-capable git options.",
+                        )
+                    if binary == "find" and sh.find_mutates(tokens):
+                        return _deny(
+                            "RUNNER_DENIED",
+                            f"{profile} role {role.name!r} is read-only: "
+                            "`find` may not delete, execute or write files.",
+                        )
+                    if binary in {"sed", "gsed"} and sh.sed_script_writes(tokens):
+                        return _deny(
+                            "RUNNER_DENIED",
+                            f"{profile} role {role.name!r} is read-only: `sed` may not run `w`/`e` commands.",
+                        )
+                return Decision()
+            denial = self._check_role_paths(entries, mode, role, profile, args, shell=True, tool_name=tool_name)
+            if denial:
+                return denial
             return Decision()
+
+        if tool_name in WRITE_TOOLS or kind == "write":
+            entries = self._write_entries(tool_name, args)
+            restricted = mode != "rw" or role.scratch_only
+            if restricted and not entries:
+                if kind == "write" and self._tool_allowed(role, tool_name, suffix):
+                    return Decision()
+                return _deny(
+                    "UNKNOWN_WRITE_TARGET",
+                    f"{profile} role {role.name!r} may not call write-like tool {tool_name!r} without a "
+                    "recognisable target path; allow it in allowed_tools.",
+                )
+            if kind == "write" and tool_name.startswith("mcp__") and self._tool_allowed(role, tool_name, suffix):
+                for path, recursive in entries:
+                    hit = self._control_hit(path, self._worker, recursive)
+                    if hit:
+                        return _deny(
+                            "CONTROL_WRITE",
+                            f"{path} matches worker-protected pattern {hit!r}.",
+                        )
+                return Decision()
+            denial = self._check_role_paths(entries, mode, role, profile, args, shell=False, tool_name=tool_name)
+            if denial:
+                return denial
+            return Decision()
+
+        restricted = mode != "rw" or role.scratch_only
+        if restricted:
+            if tool_name in NATIVE_MUTATORS:
+                if self._tool_allowed(role, tool_name):
+                    return Decision()
+                return _deny(
+                    "MUTATING_TOOL",
+                    f"{profile} role {role.name!r} may not run mutating host tool {tool_name!r}.",
+                )
+            if kind == "mcp":
+                if self._tool_allowed(role, tool_name, suffix):
+                    return Decision()
+                return _deny(
+                    "UNKNOWN_TOOL",
+                    f"{profile} role {role.name!r} may not call unknown MCP tool {tool_name!r}; "
+                    "allow it in allowed_tools.",
+                )
+            if tool_name in KNOWN_SAFE_TOOLS:
+                return Decision()
+            if self._tool_allowed(role, tool_name):
+                return Decision()
+            return _deny(
+                "UNKNOWN_TOOL",
+                f"{profile} role {role.name!r} may not call unknown tool {tool_name!r}; allow it in allowed_tools.",
+            )
 
         return Decision()
 
