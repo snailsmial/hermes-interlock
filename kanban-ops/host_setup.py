@@ -24,7 +24,7 @@ PROFILES_DIRNAME = "profiles"
 # The host resolves a root session with no profile directory to this name, so it is
 # always a host profile that needs an explicit --map or --operator decision.
 ROOT_PROFILE = "default"
-SUPPORTED_PLATFORMS = ("darwin", "linux")
+SUPPORTED_PLATFORMS = ("darwin", "linux", "win32")
 ROLE_NAMES = ("builder", "orchestrator", "reviewer", "scout")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 HOST_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -162,11 +162,6 @@ def preflight_checks(host: Host) -> tuple[Check, ...]:
     supported = ", ".join(SUPPORTED_PLATFORMS)
     if platform_ok:
         platform_reason = host.platform
-    elif host.platform == "win32":
-        platform_reason = (
-            f"unsupported platform: {host.platform} (supported: {supported}); "
-            "Windows stays gated until role-guard GH #31 and GH #34 close; see README"
-        )
     else:
         platform_reason = f"unsupported platform: {host.platform} (supported: {supported})"
     if host.hermes_version is None:
@@ -356,6 +351,21 @@ def _parse_str_list(value: object, field_name: str) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in value if str(item).strip())
 
 
+def _parse_runners(value: object, field_name: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, Mapping):
+        raise SetupError(f"{field_name} must be a mapping of binary -> list of subcommands, not {value!r}")
+    for binary, subcommands in value.items():
+        if not isinstance(binary, str) or not binary.strip():
+            raise SetupError(f"{field_name} has an invalid binary name {binary!r}")
+        if isinstance(subcommands, str) or not isinstance(subcommands, Sequence):
+            raise SetupError(f"{field_name}.{binary} must be a list of subcommand names, not {subcommands!r}")
+        for item in subcommands:
+            if not isinstance(item, str) or not item.strip():
+                raise SetupError(f"{field_name}.{binary} must contain non-empty strings, not {item!r}")
+
+
 def _load_yaml_document(text: str) -> object:
     try:
         import yaml
@@ -463,6 +473,7 @@ def _validate_role_guard_data(
             _parse_flag(spec.get("worktree_boundary", True), f"roles.{name}.worktree_boundary")
             _parse_str_list(spec.get("write_globs"), f"roles.{name}.write_globs")
             _parse_str_list(spec.get("allowed_tools"), f"roles.{name}.allowed_tools")
+            _parse_runners(spec.get("allowed_runners"), f"roles.{name}.allowed_runners")
             if allow_push and mode == "readonly":
                 raise SetupError(f"roles.{name} is read-only but sets allow_push")
             roles[name] = list(profiles)
@@ -474,6 +485,7 @@ def _validate_role_guard_data(
         workers = tuple(values.get("worker_profiles", _DEFAULT_WORKERS))
         if not workers:
             raise SetupError("worker_profiles is empty: no profile is mapped to a role")
+        _parse_runners(values.get("reviewer_allowed_runners"), "reviewer_allowed_runners")
         for profile in workers:
             if profile in _LEGACY_ROLE_MODES:
                 role = profile

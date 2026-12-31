@@ -3,7 +3,7 @@ name: scaffold-profiles
 description: Preview and apply role contracts and a plan-first project contract without overwriting.
 version: 1.1.0
 license: MIT
-platforms: [linux, macos]
+platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [kanban, scaffolding, orchestration, roles]
