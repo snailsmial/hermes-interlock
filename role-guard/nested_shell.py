@@ -19,14 +19,30 @@ POWERSHELLS = frozenset({"powershell", "pwsh"})
 MAX_DEPTH = 6
 
 _POSIX_VALUE_OPTIONS = frozenset({"--rcfile", "--init-file"})
-_CMD_RUN = re.compile(r"^//?[ckr](.*)$", re.I | re.S)
-_CMD_FLAG = re.compile(r"^//?[a-z?](?::\S*)?$", re.I)
+_CMD_RUN = re.compile(r"^(?://?[a-z](?::[^/\s]*)?)*?//?[ckr](.*)$", re.I | re.S)
+_CMD_FLAG = re.compile(r"^(?://?-?[a-z?](?::[^/\s]*)?)+$", re.I)
+_CMD_GLUED_NAME = re.compile(r"^([A-Za-z][\w.-]*)(/.*)$", re.S)
+_CMD_GLUED_FLAGS = re.compile(r"^(.*[\\.][^/]*?)(?:/-?[a-z?])+$", re.I | re.S)
+_CMD_START_VALUES = frozenset({"/d", "/affinity", "/node", "/machine"})
+_WINDOWS_TOOLS = frozenset({"setx", "xcopy", "robocopy"})
+_TOOL_OPTION = re.compile(r"^//?[a-z]+\+?(?::.*)?$", re.I | re.S)
+_ROBOCOPY_LOG = re.compile(r"^//?(?:uni)?log\+?:(.+)$", re.I | re.S)
+_VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LAUNCHER_VALUES = frozenset({"-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S"})
+_DASHES = str.maketrans(dict.fromkeys("\u2013\u2014\u2015", "-"))
+_PS_QUOTES = str.maketrans(
+    {**dict.fromkeys("\u2018\u2019\u201a\u201b", "'"), **dict.fromkeys("\u201c\u201d\u201e", '"')}
+)
+_PS_HERE_STRING = re.compile(r"@(['\"])[ \t]*\n")
+_PS_TYPE_PREFIX = re.compile(r"^(?:\[[^\]\s]*\])+(?=\$|$)")
+_PS_ASSIGN_OPERATORS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "??="})
+_PS_LEADING_WORDS = frozenset({"return", "throw", "exit", ".", ""})
 _CMD_VARIABLE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)(?::[^%]*)?%")
 _REDIRECT = re.compile(r">{1,2}(?:&[0-9])?")
 _NUMBERED_REDIRECT = re.compile(r"[0-9*]>{1,2}(?:&[0-9])?")
 _PS_ENV = re.compile(r"\$(?:env:([A-Za-z_][A-Za-z0-9_]*)|\{env:([A-Za-z_][A-Za-z0-9_]*)\})", re.I)
 _PS_ENV_ASSIGN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}\+?(=?)(.*)$", re.S)
-_PS_VARIABLE_ASSIGN = re.compile(r"^\$[A-Za-z_][\w:]*=(.*)$", re.S)
+_PS_VARIABLE_ASSIGN = re.compile(r"^\$[^\s=]+=(.*)$", re.S)
 _PS_ENV_PATH = re.compile(r"^env:[\\/]*([A-Za-z_][A-Za-z0-9_]*)$", re.I)
 _PS_SET_ENV = re.compile(r"SetEnvironmentVariable\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", re.I)
 _PS_IO_CALL = re.compile(
@@ -81,6 +97,12 @@ _PS_ALIASES = {
     "del": "remove-item",
     "epcsv": "export-csv",
     "erase": "remove-item",
+    "gc": "get-content",
+    "gci": "get-childitem",
+    "gi": "get-item",
+    "measure": "measure-object",
+    "select": "select-object",
+    "sls": "select-string",
     "iex": "invoke-expression",
     "irm": "invoke-restmethod",
     "iwr": "invoke-webrequest",
@@ -157,13 +179,50 @@ def nested_scripts(command: str, *, windows: bool = False) -> list[str]:
         if binary in POSIX_SHELLS:
             scripts = _posix_scripts(rest)
         elif binary == "eval":
-            scripts = (" ".join(rest),)
+            scripts = (" ".join(rest[1:] if rest[:1] == ["--"] else rest),)
         elif binary == "cmd":
             scripts = _cmd_scripts(rest)
         elif binary in POWERSHELLS:
             scripts = _powershell_scripts(rest)
+        elif binary in _WINDOWS_TOOLS:
+            scripts = (_windows_tool(binary, rest),)
+        elif binary in {"xargs", "winpty"}:
+            scripts = (_launched(rest),)
         found.extend(script for script in scripts if script.strip() and script not in found)
     return found
+
+
+def _launched(rest: Sequence[str]) -> str:
+    """The command that ``xargs`` or ``winpty`` starts."""
+    index = 0
+    while index < len(rest) and rest[index].startswith("-"):
+        if rest[index] == "--":
+            index += 1
+            break
+        index += 2 if rest[index] in _LAUNCHER_VALUES else 1
+    return _render(rest[index:])
+
+
+def _windows_tool(name: str, rest: Sequence[str]) -> str:
+    """``setx``, ``xcopy`` and ``robocopy`` behave the same whichever shell starts them."""
+    operands = [item for item in rest if not (_CMD_FLAG.match(item) or _TOOL_OPTION.match(item))]
+    if name == "setx":
+        variables = [f"{item.upper()}=" for item in operands if _VARIABLE_NAME.match(item)]
+        return _render(["export", *variables]) if variables else ""
+    if name == "xcopy":
+        return _render(["cp", *(operands[:2] if len(operands) > 1 else [*operands, "."])])
+    logs = [match.group(1) for match in map(_ROBOCOPY_LOG.match, rest) if match]
+    lines = [_render(["tee", *logs])] if logs else []
+    if len(operands) > 1:
+        source, target, *files = operands
+        options = {item.lstrip("/").lower() for item in rest if _TOOL_OPTION.match(item)}
+        lines.append(_render(["cp", source, target]))
+        lines.extend(_render(["cp", f"{source}/{item}", f"{target}/{item}"]) for item in files)
+        if options & {"mir", "purge"}:
+            lines.append(_render(["rm", "-r", target]))
+        if options & {"mov", "move"}:
+            lines.append(_render(["rm", "-r", *([f"{source}/{item}" for item in files] or [source])]))
+    return "\n".join(lines)
 
 
 def _posix_scripts(rest: Sequence[str]) -> list[str]:
@@ -211,7 +270,7 @@ def _cmd_quote(token: str) -> str:
 def _powershell_scripts(rest: Sequence[str]) -> list[str]:
     index = 0
     while index < len(rest):
-        token = rest[index]
+        token = rest[index][:1].translate(_DASHES) + rest[index][1:]
         name = token.lstrip("-/").lower()
         is_option = token[:1] == "-" or (token[:1] == "/" and "/" not in name)
         if not is_option or not name:
@@ -235,6 +294,9 @@ def _decode(value: str) -> str:
 
 
 def _lex(script: str, *, powershell: bool) -> list[_Command]:
+    script = script.replace("\r\n", "\n")
+    if powershell:
+        script = script.replace("\r", "\n").translate(_PS_QUOTES)
     commands: list[_Command] = [_Command()]
     escape = "`" if powershell else "^"
     separators = "|&\n(){};" if powershell else "|&\n()"
@@ -259,10 +321,25 @@ def _lex(script: str, *, powershell: bool) -> list[_Command]:
     while index < len(script):
         char = script[index]
         if char == escape and index + 1 < len(script):
-            if script[index + 1] not in "\r\n":
+            if script[index + 1] != "\n":
                 buffer.append(script[index + 1])
                 started = True
             index += 2
+            continue
+        if powershell and script.startswith("<#", index):
+            flush()
+            end = script.find("#>", index + 2)
+            index = len(script) if end < 0 else end + 2
+            continue
+        here = _PS_HERE_STRING.match(script, index) if powershell else None
+        if here:
+            end = script.find(f"\n{here.group(1)}@", here.end() - 1)
+            if end < 0:
+                raise NestedShellError("a here-string is not closed")
+            quoted = quoted or not started
+            started = True
+            buffer.append(script[here.end() : end])
+            index = end + 3
             continue
         if char == '"' or (powershell and char == "'"):
             quoted = quoted or not started
@@ -341,33 +418,35 @@ def _translate_cmd(script: str) -> str:
 
 def _cmd_words(words: Sequence[_Word]) -> list[str]:
     items = list(words)
-    if items and items[0].text.startswith("@"):
-        items[0] = _Word(items[0].text[1:], items[0].quoted)
     while items:
+        if not items[0].quoted:
+            text = items[0].text.lstrip("@")
+            glued = _CMD_GLUED_NAME.match(text)  # `del/q` is `del /q`
+            items[:1] = [_Word(part) for part in (glued.groups() if glued else (text,))]
         head = items[0].text.lower()
         if head in {"do", "else", "call", ""}:
             items = items[1:]
         elif head == "if":
             items = _after_cmd_condition(items[1:])
         elif head == "start":
-            items = items[1:]
-            if items and items[0].quoted:
-                items = items[1:]
-            while items and _CMD_FLAG.match(items[0].text):
-                items = items[1:]
+            items = _after_cmd_start(items[1:])
         else:
             break
     if not items:
         return []
     name = sh.normalize_binary(items[0].text).lower()
-    operands = [item.text for item in items[1:] if item.quoted or not _CMD_FLAG.match(item.text)]
+    operands = [
+        item.text if item.quoted else _CMD_GLUED_FLAGS.sub(r"\1", item.text)
+        for item in items[1:]
+        if item.quoted or not _CMD_FLAG.match(item.text)
+    ]
     if name in {"del", "erase", "rd", "rmdir"}:
         return ["rm", "-r", *(operands or ["."])]
     if name in {"md", "mkdir"}:
         return ["tee", *operands]
     if name == "mklink":
         return ["tee", *operands[:1]]
-    if name in {"copy", "xcopy", "robocopy"}:
+    if name == "copy":
         return ["cp", *(operands[:2] if len(operands) > 1 else [*operands, "."])]
     if name == "move":
         return ["mv", *(operands[:2] if len(operands) > 1 else [*operands, "."])]
@@ -376,11 +455,22 @@ def _cmd_words(words: Sequence[_Word]) -> list[str]:
     if name == "type":
         return ["cat", *operands]
     if name == "set" and operands:
-        variable, _, value = " ".join(operands).partition("=")
-        return ["export", f"{variable.strip().upper()}={value}"]
-    if name == "setx" and operands:
-        return ["export", f"{operands[0].upper()}={' '.join(operands[1:])}"]
+        variable, assigns, value = " ".join(operands).partition("=")
+        return ["export", f"{variable.strip().upper()}={value}"] if assigns else []
     return [item.text for item in items]
+
+
+def _after_cmd_start(items: list[_Word]) -> list[_Word]:
+    titled = False
+    while items:
+        if items[0].quoted and not titled:
+            titled = True
+            items = items[1:]
+        elif not items[0].quoted and items[0].text.startswith("/"):
+            items = items[2 if items[0].text.lower() in _CMD_START_VALUES else 1 :]
+        else:
+            break
+    return items
 
 
 def _after_cmd_condition(items: list[_Word]) -> list[_Word]:
@@ -416,26 +506,19 @@ def _translate_powershell(script: str, depth: int = 0) -> str:
 
 
 def _powershell_lines(command: _Command, depth: int) -> list[str]:
-    words = list(command.words)
-    if words and not words[0].quoted:
-        environment = _PS_ENV_ASSIGN.match(words[0].text)
-        follows = len(words) > 1 and words[1].text in {"=", "+="}
-        if environment and (environment.group(2) or follows):
-            return [_render(["export", f"{environment.group(1)}="], command.redirects)]
-        variable = _PS_VARIABLE_ASSIGN.match(words[0].text)
-        if variable:
-            words[0] = _Word(variable.group(1))
-        elif words[0].text.startswith("$") and follows:
-            words = words[2:]
-        if words and words[0].text in {".", ""}:
-            words = words[1:]
+    words, variables = _powershell_command(list(command.words))
+    if variables:
+        exports = _render(["export", *(f"{name}=" for name in variables)])
+        return [exports, *_powershell_lines(_Command(words, command.redirects), depth)]
     if not words:
         return [_render([], command.redirects)] if command.redirects else []
 
-    name = words[0].text.lower()
+    name = words[0].text.translate(_DASHES).lower()
     if "-" in name:
         name = name.rsplit("\\", 1)[-1]
-    name = _PS_ALIASES.get(name, name)
+    if name in _PS_ALIASES:
+        name = _PS_ALIASES[name]
+        words[0] = _Word(name)
     if name == "invoke-expression":
         parameters, positional = _parameters(words[1:])
         inner = _values(parameters, "command") or [item for group in positional for item in group]
@@ -443,25 +526,68 @@ def _powershell_lines(command: _Command, depth: int) -> list[str]:
     translate = _cmdlet(name)
     if translate is None:
         return [_render([word.text for word in words], command.redirects)]
-    parameters, positional = _parameters(words[1:])
+    parameters, positional = _parameters(words[1:], verb_takes_value=name == "start-process")
+    if name == "tee-object" and _values(parameters, "variable") and not _sources(parameters, positional)[0]:
+        return [_render([], command.redirects)]
     return [*translate(parameters, positional), _render([], command.redirects)]
+
+
+def _powershell_command(words: list[_Word]) -> tuple[list[_Word], list[str]]:
+    """The command behind keywords, casts and assignments, and the environment names assigned."""
+    variables: list[str] = []
+    while words and not words[0].quoted:
+        text = _PS_TYPE_PREFIX.sub("", words[0].text)
+        if text.lower() in _PS_LEADING_WORDS:
+            words = words[1:]
+            continue
+        if not text.startswith("$"):
+            break
+        environment = _PS_ENV_ASSIGN.match(text)
+        assigned = _PS_VARIABLE_ASSIGN.match(text)
+        if environment and environment.group(2):
+            variables.append(environment.group(1))
+            words = [_Word(environment.group(3)), *words[1:]]
+            continue
+        if assigned:
+            words = [_Word(assigned.group(1)), *words[1:]]
+            continue
+        count = 1  # `$a, $b = ...` assigns several names
+        while count < len(words) and words[count].text.startswith("$") and "=" not in words[count].text:
+            count += 1
+        operator = words[count].text if count < len(words) else ""
+        if operator in _PS_ASSIGN_OPERATORS:
+            rest = words[count + 1 :]
+        elif operator.startswith("="):
+            rest = [_Word(operator[1:]), *words[count + 1 :]]
+        elif operator.startswith("$") and "=" in operator:
+            rest = words[count:]
+        elif operator.lower() == "in":
+            words = words[count + 1 :]
+            continue
+        else:
+            break
+        targets = [text, *(word.text for word in words[1:count])]
+        variables.extend(match.group(1) for match in map(_PS_ENV_ASSIGN.match, targets) if match)
+        words = rest
+    return words, variables
 
 
 _Parameters = dict[str, list[str]]
 _Positional = list[list[str]]
 
 
-def _parameters(words: Sequence[_Word]) -> tuple[_Parameters, _Positional]:
+def _parameters(words: Sequence[_Word], *, verb_takes_value: bool = False) -> tuple[_Parameters, _Positional]:
     named: _Parameters = {}
     positional: _Positional = []
     target: list[str] | None = None
     expects_value = False
     for word in words:
-        match = None if word.quoted else _PS_PARAMETER.match(word.text)
+        match = None if word.quoted else _PS_PARAMETER.match(word.text[:1].translate(_DASHES) + word.text[1:])
         if match and not word.joined:
             name = match.group(1).lower()
             target = named.setdefault(name, [])
-            expects_value = not any(switch.startswith(name) for switch in _PS_SWITCHES)
+            is_switch = any(switch.startswith(name) for switch in _PS_SWITCHES)
+            expects_value = not is_switch or (verb_takes_value and name == "verb")
             if match.group(2):
                 target.append(match.group(2))
                 expects_value = False
@@ -565,6 +691,13 @@ def _start_process(parameters: _Parameters, positional: _Positional) -> list[str
     arguments = _values(parameters, "argumentlist", "args") or [item for group in remaining for item in group]
     if not program:
         return []
-    if len(arguments) == 1:
-        arguments = arguments[0].split()
+    # platform: Start-Process joins its arguments with spaces and the program splits them again
+    text = " ".join(arguments)
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.quotes, lexer.escape, lexer.commenters = '"', "", ""
+    try:
+        arguments = list(lexer)
+    except ValueError:
+        arguments = text.split()
     return [_render([program[0], *arguments])]

@@ -26,6 +26,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shlex
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -167,7 +168,28 @@ _MCP_ACTION_WORDS = frozenset(
         "grant",
     }
 )
-SAFE_READ_BINARIES = frozenset({"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"})
+SAFE_READ_BINARIES = frozenset(
+    {"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo", "dir", "findstr"}
+) | frozenset(
+    {
+        "format-list",
+        "format-table",
+        "get-childitem",
+        "get-content",
+        "get-item",
+        "get-location",
+        "measure-object",
+        "out-host",
+        "out-null",
+        "out-string",
+        "resolve-path",
+        "select-object",
+        "select-string",
+        "test-path",
+        "write-host",
+        "write-output",
+    }
+)
 _PATH_KEY_TOKENS = frozenset(
     {
         "path",
@@ -313,8 +335,12 @@ def tool_kind(tool_name: str) -> tuple[str, str]:
 def _command_arg(args: Mapping[str, Any]) -> str:
     for key in ("command", "cmd", "shell_command", "script"):
         value = args.get(key)
+        extra = args.get("args")
+        tail = [shlex.quote(str(item)) for item in extra] if isinstance(extra, (list, tuple)) else []
         if isinstance(value, str) and value:
-            return value
+            return " ".join([value, *tail])
+        if isinstance(value, (list, tuple)) and value:
+            return " ".join([*(shlex.quote(str(item)) for item in value), *tail])
     return ""
 
 

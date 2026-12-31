@@ -249,6 +249,9 @@ are rewritten as the equivalent POSIX command, then judged by the same rules as
 the outer command. A script that cannot be decoded, or shells nested more than
 six deep, is denied with `NESTED_SHELL`. Script files (`-File`, `build.ps1`),
 values built at run time and unlisted cmdlets or .NET calls are not resolved.
+`setx`, `xcopy`, `robocopy` and commands started by `xargs` or `winpty` are read
+the same way in every shell. When a contract file is a link, removing or moving
+the directory that holds its target is not detected.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the
