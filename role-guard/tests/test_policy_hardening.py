@@ -838,3 +838,58 @@ def test_protected_read_patterns_apply_to_write_like_tools(host, profile):
     assert pol.evaluate("mcp__fs__copy_file", copy_args, profile).code == "READ_BLOCKED"
     move_patch = f"*** Begin Patch\n*** Move File: {key} -> {ws / 'moved.txt'}\n*** End Patch\n"
     assert pol.evaluate("patch", {"mode": "patch", "patch": move_patch}, profile).code == "READ_BLOCKED"
+
+
+def test_unclosed_parens_evaluate_stays_fast(host):
+    import time
+
+    pol = make_role_policy(host)
+    start = time.monotonic()
+    decision = pol.evaluate("terminal", {"command": "echo " + "(" * 4000}, "builder")
+    elapsed = time.monotonic() - start
+    assert decision.blocked is False
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    (
+        ("sed -n '1,+3w out' f", "READONLY_WRITE"),
+        ("sed -n '/x/,+1w out' f", "READONLY_WRITE"),
+        ("sed -n '2,~4w out' f", "READONLY_WRITE"),
+        ("sed '1,+3e id' f", "RUNNER_DENIED"),
+    ),
+)
+def test_readonly_with_allowed_runners_blocks_sed_relative_addresses(host, command, expected):
+    pol = make_role_policy(
+        host,
+        roles={
+            "reviewer": {
+                "profiles": ["reviewer"],
+                "mode": "readonly",
+                "allowed_runners": {"sed": ["*"]},
+            }
+        },
+    )
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").code == expected
+
+
+def test_builder_blocks_sed_write_to_control_file(host):
+    root, _ws, _env = host
+    pol = make_role_policy(host)
+    target = root / "role-guard.yaml"
+    assert pol.evaluate("terminal", {"command": f"sed -n 'w {target}' f"}, "builder").code == "CONTROL_WRITE"
+    assert pol.evaluate("terminal", {"command": f"sed -n 's/a/b/w {target}' f"}, "builder").code == "CONTROL_WRITE"
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "env -S 'git push'",
+        "sudo --user bob git push",
+        "timeout 5 git push",
+    ),
+)
+def test_push_gate_blocks_wrapper_bypasses(host, command):
+    pol = make_role_policy(host)
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED"

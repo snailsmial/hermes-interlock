@@ -151,3 +151,124 @@ def test_windows_shell_selection_prefers_git_rejects_wsl_and_ignores_cwd(
     with pytest.raises(errors.ContractError) as relative_root:
         backend.resolve_shell({"PATH": "", "ProgramFiles": "gitroot"})
     assert relative_root.value.code == "POSIX_SHELL_MISSING"
+
+
+def test_windows_lock_layout_matches_across_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate_platform, _ = _load("worktree-gate", "worktree_gate")
+    integrate_platform, _ = _load("batch-integrate", "batch_integrate")
+
+    assert integrate_platform._WINDOWS_LOCK_OFFSET == gate_platform._WINDOWS_LOCK_OFFSET
+    assert integrate_platform._WINDOWS_OWNER_SLOT == gate_platform._WINDOWS_OWNER_SLOT
+
+    calls: list[tuple[str, int, int, int]] = []
+    lock_file = tmp_path / "verify.lock"
+    lock_file.write_bytes(b"")
+
+    class _FakeMsvcrt:
+        LK_NBLCK = 1
+        LK_UNLCK = 2
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            calls.append(("locking", os.lseek(fd, 0, os.SEEK_CUR), mode, nbytes))
+
+    monkeypatch.setitem(sys.modules, "msvcrt", _FakeMsvcrt)
+    offset = gate_platform._WINDOWS_LOCK_OFFSET
+    slot = gate_platform._WINDOWS_OWNER_SLOT
+
+    for name, module in (("gate", gate_platform), ("integrate", integrate_platform)):
+        backend = module.WindowsPlatform()
+        calls.clear()
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        fd = os.open(lock_file, flags, 0o600)
+        try:
+            kwargs = {"timeout": 0.1, "path": lock_file}
+            if name == "gate":
+                kwargs["what"] = "verify demo/t1"
+            backend.lock_exclusive(fd, **kwargs)
+            backend.write_lock_owner(fd, f"123 {name}\n")
+            owner_size = os.fstat(fd).st_size
+            backend.unlock(fd)
+        finally:
+            os.close(fd)
+        assert calls == [
+            ("locking", offset, _FakeMsvcrt.LK_NBLCK, 1),
+            ("locking", offset, _FakeMsvcrt.LK_UNLCK, 1),
+        ], name
+        assert owner_size == slot, name
+        raw = lock_file.read_bytes()
+        assert len(raw) == slot
+        assert raw.startswith(f"123 {name}\n".encode())
+
+
+@pytest.mark.parametrize(
+    ("holder", "contender"),
+    [
+        (("worktree-gate", "worktree_gate"), ("batch-integrate", "batch_integrate")),
+        (("batch-integrate", "batch_integrate"), ("worktree-gate", "worktree_gate")),
+    ],
+)
+def test_shared_verify_lock_excludes_across_plugins(
+    holder: tuple[str, str], contender: tuple[str, str], tmp_path: Path
+) -> None:
+    import subprocess
+
+    lock_file = tmp_path / "verify.lock"
+    holder_script = (
+        "import os, sys; from pathlib import Path; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "mod = __import__(sys.argv[2] + '._platform', fromlist=['current']); "
+        "path = Path(sys.argv[3]); "
+        "fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600); "
+        "kw = {'timeout': 2.0, 'path': path}; "
+        "kw.update({'what': 'holder'} if sys.argv[2] == 'worktree_gate' else {}); "
+        "mod.current().lock_exclusive(fd, **kw); "
+        "mod.current().write_lock_owner(fd, f'{os.getpid()} holder\\n'); "
+        "sys.stdout.write('locked\\n'); sys.stdout.flush(); "
+        "sys.stdin.read(); "
+        "mod.current().unlock(fd); os.close(fd)"
+    )
+    contender_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "mod = __import__(sys.argv[2] + '._platform', fromlist=['current'])\n"
+        "errs = __import__(sys.argv[2] + '.errors', fromlist=['ContractError'])\n"
+        "path = Path(sys.argv[3])\n"
+        "fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600)\n"
+        "kw = {'timeout': 0.15, 'path': path}\n"
+        "if sys.argv[2] == 'worktree_gate':\n"
+        "    kw['what'] = 'contender'\n"
+        "try:\n"
+        "    mod.current().lock_exclusive(fd, **kw)\n"
+        "except errs.ContractError as exc:\n"
+        "    print(exc.code); sys.exit(0 if exc.code == 'LOCK_TIMEOUT' else 2)\n"
+        "else:\n"
+        "    mod.current().unlock(fd); print('ACQUIRED'); sys.exit(1)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(ROOT / holder[0]), holder[1], str(lock_file)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "locked", proc.stderr.read() if proc.stderr else ""
+        try_lock = subprocess.run(
+            [sys.executable, "-c", contender_script, str(ROOT / contender[0]), contender[1], str(lock_file)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert try_lock.returncode == 0, (try_lock.stdout, try_lock.stderr)
+        assert try_lock.stdout.strip() == "LOCK_TIMEOUT"
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

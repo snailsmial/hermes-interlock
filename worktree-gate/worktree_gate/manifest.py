@@ -315,11 +315,34 @@ def _preset_dict(preset: Preset) -> dict[str, Any]:
     }
 
 
+def _check_skip_cycles(presets: Mapping[str, Preset]) -> None:
+    visiting: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(name: str) -> None:
+        state = visiting.get(name, 0)
+        if state == 2:
+            return
+        if state == 1:
+            cycle = [*stack[stack.index(name) :], name]
+            raise ContractError("MANIFEST_INVALID", f"skip_names cycle: {' -> '.join(cycle)}")
+        visiting[name] = 1
+        stack.append(name)
+        for target in presets[name].skip_names:
+            visit(target)
+        stack.pop()
+        visiting[name] = 2
+
+    for name in sorted(presets):
+        visit(name)
+
+
 def _derive(presets: Mapping[str, Preset]) -> None:
     for name, preset in sorted(presets.items()):
         _require(name not in preset.skip_names, "MANIFEST_INVALID", f"preset {name!r} skips itself")
         unknown = [item for item in preset.skip_names if item not in presets]
         _require(not unknown, "PRESET_UNKNOWN", f"preset {name!r} skips undeclared {unknown}")
+    _check_skip_cycles(presets)
 
 
 def _read_json_bytes(path: Path) -> tuple[dict[str, Any], bytes]:

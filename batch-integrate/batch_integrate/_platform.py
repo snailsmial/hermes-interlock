@@ -24,6 +24,10 @@ CHUNK_BYTES = 64 * 1024
 LOCK_POLL_SECONDS = 0.05
 SHELL_ENV = "HERMES_GATE_SHELL"
 
+#: Byte offset of the Windows mandatory lock; owner text stays at offset 0.
+_WINDOWS_LOCK_OFFSET = 1 << 16
+_WINDOWS_OWNER_SLOT = 512
+
 _WINDOWS_SHELL_REJECT = frozenset({"cmd", "cmd.exe", "command.com", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _WINDOWS_WSL_DIRECTORIES = frozenset({"system32", "sysnative", "windowsapps"})
 _WINDOWS_GIT_SHELLS = (
@@ -445,8 +449,8 @@ class WindowsPlatform:
 
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
+            os.lseek(fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
             try:
-                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 return
             except OSError:
@@ -455,15 +459,17 @@ class WindowsPlatform:
                 time.sleep(LOCK_POLL_SECONDS)
 
     def write_lock_owner(self, fd: int, text: str) -> None:
+        data = text.encode("utf-8")[:_WINDOWS_OWNER_SLOT]
+        data = data.ljust(_WINDOWS_OWNER_SLOT, b" ")
         os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        os.write(fd, text.encode("utf-8")[:1024])
-        os.fsync(fd)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
 
     def unlock(self, fd: int) -> None:
         import msvcrt
 
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
     def supervise(

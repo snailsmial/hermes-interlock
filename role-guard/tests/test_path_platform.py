@@ -122,6 +122,13 @@ def test_posix_flavour_rows_keep_their_codes(posix_paths, rel, profile, code):
     assert pol.evaluate("write_file", {"path": path}, profile).code == code
 
 
+@pytest.mark.parametrize(("rel", "profile", "code"), ROWS)
+def test_posix_flavour_normalizes_backslash_root_spellings(posix_paths, rel, profile, code):
+    pol = _policy(POSIX_ROOT.replace("/", "\\"))
+    path = POSIX_ROOT + "/" + rel
+    assert pol.evaluate("write_file", {"path": path}, profile).code == code
+
+
 def test_posix_flavour_matching_stays_case_sensitive(posix_paths):
     pol = _policy(POSIX_ROOT)
     assert pol.pattern_hit(POSIX_ROOT + "/ROLE-GUARD.YAML", "always") == ""

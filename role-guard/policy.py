@@ -1185,10 +1185,11 @@ class Policy:
             if os.name == "nt":
                 canonical = _norm(os.path.realpath(canonical))
             return canonical
+        text = text.replace("\\", "/")
         if not _PATH.isabs(text):
-            anchor = base or os.getcwd()
+            anchor = (base or os.getcwd()).replace("\\", "/")
             if not _PATH.isabs(anchor):
-                anchor = _PATH.join(os.getcwd(), anchor)
+                anchor = _PATH.join(os.getcwd().replace("\\", "/"), anchor)
             text = _PATH.join(anchor, text)
         return _norm(_PATH.realpath(text))
 

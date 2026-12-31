@@ -703,7 +703,7 @@ def test_verify_refuses_root_file_hidden_from_a_subdirectory_repo(monkeypatch, t
 def test_verify_refuses_when_manifest_changes_during_run(monkeypatch, tmp_path, capsys):
     manifest_file = tmp_path / "hermes" / "kanban" / "boards" / "alpha" / "orchestration.json"
     command = _python_command(
-        f"import pathlib; p=pathlib.Path({str(manifest_file)!r}); p.write_bytes(p.read_bytes()+bytes([10]))"
+        f"import pathlib; p=pathlib.Path({manifest_file.as_posix()!r}); p.write_bytes(p.read_bytes()+bytes([10]))"
     )
     _home, state, _repo, _key = _setup_cli(monkeypatch, tmp_path, command=command, preset="slow")
 

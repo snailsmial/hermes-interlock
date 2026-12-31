@@ -272,3 +272,53 @@ def test_shell_heredoc_with_trailing_separator_is_parsed():
     assert "git push" in segments("bash <<'EOF' || exit 1\ngit push\nEOF")
     assert "git push" in segments("bash <<'EOF' && exit 1\ngit push\nEOF")
     assert "git push" in segments("bash <<'EOF'; exit 1\ngit push\nEOF")
+
+
+def test_unclosed_double_parens_stay_linear():
+    import time
+
+    for command in ("echo " + "(" * 8000, "echo " + "$((" * 2000):
+        start = time.monotonic()
+        assert strip_comments(command)
+        assert segments(command)
+        assert write_targets(command) == []
+        assert time.monotonic() - start < 1.0
+    assert segments("# don't\n((1+2))\ngit push") == ["((1+2))", "git push"]
+    assert segments("((echo a) # don't\n((1+2))\ngit push") == ["((echo a)", "((1+2))", "git push"]
+    assert segments("cat <<'EOF'\ndon't\nEOF\n$((1<<2))\ngit push") == ["cat <<'EOF'", "$((1<<2))", "git push"]
+
+
+def test_sed_relative_and_step_addresses_and_write_targets():
+    for command in (
+        "sed -n '1,+3w out' f",
+        "sed -n '/x/,+1w out' f",
+        "sed -n '2,~4w out' f",
+        "sed -n '1, +3W out' f",
+        "sed '1,+3e id' f",
+    ):
+        assert sed_script_writes(argv(command)) is True, command
+    assert write_targets("sed -n '1,+3w out' f") == ["out"]
+    assert write_targets("sed -n '/x/,+1w out' f") == ["out"]
+    assert write_targets("sed -n '2,~4w out' f") == ["out"]
+    assert write_targets("sed -n 'w /tmp/h/role-guard.yaml' f") == ["/tmp/h/role-guard.yaml"]
+    assert write_targets("sed -n 's/a/b/gw /tmp/h/role-guard.yaml' f") == ["/tmp/h/role-guard.yaml"]
+
+
+def test_strip_wrappers_handles_env_split_string_sudo_long_opts_and_timeout():
+    for command in (
+        "env -S 'git push'",
+        "env -S'git push'",
+        "env -iS 'git push'",
+        "env --split-string 'git push'",
+        "env --split-string='git push'",
+        "env -S 'FOO=1 git push'",
+        "sudo --user bob git push",
+        "sudo --user=bob git push",
+        "sudo --group wheel --chroot /tmp git push",
+        "nice --adjustment 10 git push",
+        "timeout 5 git push",
+        "timeout -k 1 5 git push",
+        "timeout --signal=TERM 5 git push",
+        "gtimeout 5s git push",
+    ):
+        assert strip_wrappers(argv(command)) == ["git", "push"], command

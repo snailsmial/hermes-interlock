@@ -249,6 +249,43 @@ def test_skip_names_cannot_skip_itself(tmp_path):
     assert exc.value.code == "MANIFEST_INVALID"
 
 
+def test_skip_names_cycles_are_rejected(tmp_path):
+    with pytest.raises(ContractError) as two_cycle:
+        load(
+            tmp_path,
+            presets={
+                "a": {"command": "x", "skip_names": ["b"]},
+                "b": {"command": "x", "skip_names": ["a"]},
+                "c": {"command": "x"},
+            },
+        )
+    assert two_cycle.value.code == "MANIFEST_INVALID"
+    assert "a -> b -> a" in two_cycle.value.detail
+
+    with pytest.raises(ContractError) as three_cycle:
+        load(
+            tmp_path,
+            presets={
+                "a": {"command": "x", "skip_names": ["b"]},
+                "b": {"command": "x", "skip_names": ["c"]},
+                "c": {"command": "x", "skip_names": ["a"]},
+            },
+        )
+    assert three_cycle.value.code == "MANIFEST_INVALID"
+    assert "a -> b -> c -> a" in three_cycle.value.detail
+
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b", "c"]},
+            "b": {"command": "x", "skip_names": ["d"]},
+            "c": {"command": "x", "skip_names": ["d"]},
+            "d": {"command": "x"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets) == ("a",)
+
+
 def test_skip_names_may_reference_an_overlay_preset(tmp_path):
     loaded = manifest.load_manifest(
         write(tmp_path, base(presets={"unit": {"command": "x", "skip_names": ["lint"]}})),

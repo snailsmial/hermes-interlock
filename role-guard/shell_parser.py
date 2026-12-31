@@ -30,6 +30,7 @@ __all__ = [
     "normalize_binary",
     "find_mutates",
     "sed_script_writes",
+    "sed_script_write_targets",
 ]
 
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero", "/dev/zero "})
@@ -45,14 +46,43 @@ _SHELL_KEYWORDS = frozenset(
 )
 _TRAILING_KEYWORDS = frozenset({"fi", "done", "esac", "then", "do"})
 _PUNCTUATION = frozenset({"(", ")", "{", "}", "!", ";;", "&", "|", "&&", "||"})
-_WRAPPERS = frozenset({"env", "command", "time", "exec", "nohup", "builtin", "sudo", "doas", "nice"})
+_WRAPPERS = frozenset(
+    {"env", "command", "time", "exec", "nohup", "builtin", "sudo", "doas", "nice", "timeout", "gtimeout"}
+)
 _WRAPPER_VALUE_OPTIONS = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-p", "-r", "-t", "-U", "-h"}),
+    "sudo": frozenset(
+        {
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-C",
+            "--close-from",
+            "-D",
+            "--chdir",
+            "-p",
+            "--prompt",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-U",
+            "--other-user",
+            "-h",
+            "--host",
+            "-R",
+            "--chroot",
+            "-T",
+            "--command-timeout",
+        }
+    ),
     "doas": frozenset({"-u", "-C"}),
-    "nice": frozenset({"-n"}),
+    "nice": frozenset({"-n", "--adjustment"}),
     "exec": frozenset({"-a"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "gtimeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
     "command": frozenset(),
     "nohup": frozenset(),
     "builtin": frozenset(),
@@ -164,53 +194,99 @@ def _escaped_pair(text: str, index: int, quote: str) -> bool:
     return following in " \t\n;&|<>()`\"'\\(){}"
 
 
-def _arithmetic_end(text: str, start: int) -> int | None:
-    """End of a ``((...))`` arithmetic body when closed by ``))``, else ``None``.
+class _ArithmeticMatcher:
+    """Lazy single-pass matcher for ``((...))`` / ``$((...))`` spans."""
 
-    ``start`` is just past the opening ``((`` (or ``$((``). Bash treats ``((`` as
-    arithmetic only when the ``)`` that closes the outer parenthesis is followed
-    by another ``)``; otherwise (and when no close is found) it is ordinary
-    grouping, so callers must keep parsing the text as commands.
-    """
-    depth = 2
-    quote = ""
-    quote_escapes = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if quote:
-            if quote_escapes and ch == "\\" and i + 1 < n:
-                i += 2
+    def __init__(self, text: str, *, comments: bool = False, heredocs: bool = False) -> None:
+        self._text = text
+        self._comments = comments
+        self._heredocs = heredocs
+        self._close: dict[int, int] | None = None
+
+    def _build(self) -> dict[int, int]:
+        text = self._text
+        n = len(text)
+        close: dict[int, int] = {}
+        stack: list[int] = []
+        quote = ""
+        quote_escapes = False
+        word_start = True
+        dollar_run = 0
+        pending: list[tuple[str, bool]] = []
+        i = 0
+        while i < n:
+            ch = text[i]
+            if quote:
+                if quote_escapes and ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+                    quote_escapes = False
+                i += 1
                 continue
-            if ch == quote:
-                quote = ""
-                quote_escapes = False
+            if ch == "\\":
+                if i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    continue
+                i += 2 if i + 1 < n else 1
+                word_start = False
+                dollar_run = 0
+                continue
+            if ch in "\"'":
+                quote = ch
+                quote_escapes = ch == '"' or (ch == "'" and dollar_run % 2 == 1)
+                word_start = False
+                dollar_run = 0
+                i += 1
+                continue
+            if self._heredocs and not stack and ch == "<" and i + 1 < n and text[i + 1] == "<":
+                spec = _heredoc_spec(text, i)
+                if spec is not None:
+                    delimiter, strip_tabs, end = spec
+                    pending.append((delimiter, strip_tabs))
+                    word_start = False
+                    dollar_run = 0
+                    i = end
+                    continue
+            if ch == "\n":
+                i += 1
+                if pending:
+                    _bodies, end, complete = _heredoc_bodies(text, i, pending)
+                    pending.clear()
+                    if complete:
+                        i = end
+                word_start = True
+                dollar_run = 0
+                continue
+            if self._comments and ch == "#" and word_start:
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if ch == "(":
+                stack.append(i)
+            elif ch == ")" and stack:
+                close[stack.pop()] = i
+            word_start = ch in _WORD_START_SEPARATORS
+            dollar_run = dollar_run + 1 if ch == "$" else 0
             i += 1
-            continue
-        if ch in "\"'":
-            quote = ch
-            quote_escapes = ch == '"' or (ch == "'" and i > 0 and text[i - 1] == "$")
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 1:
-                if i + 1 < n and text[i + 1] == ")":
-                    return i + 2
-                return None
-        i += 1
-    return None
+        return close
+
+    def end(self, start: int) -> int | None:
+        if self._close is None:
+            self._close = self._build()
+        close_index = self._close.get(start - 1)
+        if close_index is None:
+            return None
+        if close_index + 1 < len(self._text) and self._text[close_index + 1] == ")":
+            return close_index + 2
+        return None
 
 
 def strip_comments(text: str) -> str:
     """Drop ``#`` comments, keeping ``#`` inside quotes and mid-word ``#``."""
     out: list[str] = []
+    arithmetic = _ArithmeticMatcher(text, comments=True, heredocs=True)
     quote = ""
     quote_escapes = False
     word_start = True
@@ -234,7 +310,7 @@ def strip_comments(text: str) -> str:
             i += 1
             continue
         if ch == "$" and text.startswith("$((", i):
-            end = _arithmetic_end(text, i + 3)
+            end = arithmetic.end(i + 3)
             if end is not None:
                 out.append(text[i:end])
                 word_start = False
@@ -242,7 +318,7 @@ def strip_comments(text: str) -> str:
                 i = end
                 continue
         if ch == "(" and text.startswith("((", i):
-            end = _arithmetic_end(text, i + 2)
+            end = arithmetic.end(i + 2)
             if end is not None:
                 out.append(text[i:end])
                 word_start = False
@@ -324,6 +400,7 @@ def segments(text: str) -> list[str]:
     shell syntax.
     """
     clean = strip_comments(text)
+    arithmetic = _ArithmeticMatcher(clean, comments=False, heredocs=True)
     parts: list[str] = []
     buf: list[str] = []
     quote = ""
@@ -357,7 +434,7 @@ def segments(text: str) -> list[str]:
             i += 1
             continue
         if ch == "$" and clean.startswith("$((", i):
-            end = _arithmetic_end(clean, i + 3)
+            end = arithmetic.end(i + 3)
             if end is not None:
                 buf.append(clean[i:end])
                 redirect_before = False
@@ -365,7 +442,7 @@ def segments(text: str) -> list[str]:
                 i = end
                 continue
         if ch == "(" and clean.startswith("((", i):
-            end = _arithmetic_end(clean, i + 2)
+            end = arithmetic.end(i + 2)
             if end is not None:
                 buf.append(clean[i:end])
                 redirect_before = False
@@ -522,6 +599,31 @@ def strip_wrappers(tokens: list[str] | tuple[str, ...]) -> list[str]:
             if token == "--":
                 argv_list.pop(0)
                 break
+            if name == "env":
+                if token == "--split-string":
+                    payload = argv_list[1] if len(argv_list) > 1 else ""
+                    argv_list = [*argv(payload), *argv_list[2:]]
+                    continue
+                if token.startswith("--split-string="):
+                    payload = token.split("=", 1)[1]
+                    argv_list = [*argv(payload), *argv_list[1:]]
+                    continue
+                if token.startswith("-") and not token.startswith("--"):
+                    split_at = -1
+                    for idx, flag in enumerate(token[1:], start=1):
+                        if flag in ("u", "C"):
+                            break
+                        if flag == "S":
+                            split_at = idx
+                            break
+                    if split_at != -1:
+                        remainder = token[split_at + 1 :]
+                        if remainder:
+                            argv_list = [*argv(remainder), *argv_list[1:]]
+                        else:
+                            payload = argv_list[1] if len(argv_list) > 1 else ""
+                            argv_list = [*argv(payload), *argv_list[2:]]
+                        continue
             if token in value_options:
                 argv_list = argv_list[2:]
                 continue
@@ -532,6 +634,8 @@ def strip_wrappers(tokens: list[str] | tuple[str, ...]) -> list[str]:
                 argv_list.pop(0)
                 continue
             break
+        if name in {"timeout", "gtimeout"} and argv_list:
+            argv_list.pop(0)
     return argv_list
 
 
@@ -650,6 +754,7 @@ def _target_word(text: str, start: int) -> tuple[str, int]:
 def redirect_targets(segment: str) -> list[str]:
     """Paths opened for writing by ``>``/``>>``/``&>`` (fd duplication excluded)."""
     targets: list[str] = []
+    arithmetic = _ArithmeticMatcher(segment)
     i = 0
     quote = ""
     quote_escapes = False
@@ -670,13 +775,13 @@ def redirect_targets(segment: str) -> list[str]:
             i += 1
             continue
         if ch == "$" and segment.startswith("$((", i):
-            end = _arithmetic_end(segment, i + 3)
+            end = arithmetic.end(i + 3)
             if end is not None:
                 i = end
                 dollar_run = 0
                 continue
         if ch == "(" and segment.startswith("((", i):
-            end = _arithmetic_end(segment, i + 2)
+            end = arithmetic.end(i + 2)
             if end is not None:
                 i = end
                 dollar_run = 0
@@ -801,7 +906,9 @@ def _sed_operands(tokens: list[str]) -> tuple[list[str], list[str]]:
     return scripts, [item for item in files if item]
 
 
-def _sed_script_writes(script: str) -> bool:
+def _parse_sed_script(script: str) -> tuple[bool, list[str]]:
+    writes = False
+    targets: list[str] = []
     i = 0
     n = len(script)
     while i < n:
@@ -809,9 +916,21 @@ def _sed_script_writes(script: str) -> bool:
             i += 1
         if i >= n:
             break
+        after_comma = False
         while i < n:
             while i < n and script[i] in " \t":
                 i += 1
+            if after_comma and i < n and script[i] in "+~":
+                cursor = i + 1
+                while cursor < n and script[cursor] in " \t":
+                    cursor += 1
+                if cursor < n and script[cursor].isdigit():
+                    i = cursor
+                    while i < n and script[i].isdigit():
+                        i += 1
+                    after_comma = False
+                    break
+                break
             if i < n and script[i].isdigit():
                 while i < n and (script[i].isdigit() or script[i] == "~"):
                     i += 1
@@ -837,8 +956,9 @@ def _sed_script_writes(script: str) -> bool:
             if i < n and script[i] in "IM":
                 while i < n and script[i] in "IM":
                     i += 1
-            if i < n and script[i] in ",+~":
+            if not after_comma and i < n and script[i] == ",":
                 i += 1
+                after_comma = True
                 continue
             break
         while i < n and script[i] in " \t":
@@ -850,8 +970,20 @@ def _sed_script_writes(script: str) -> bool:
         if i >= n:
             break
         command = script[i]
-        if command in "wWeE":
-            return True
+        if command in "wW":
+            writes = True
+            newline = script.find("\n", i + 1)
+            end = n if newline == -1 else newline
+            target = script[i + 1 : end].strip(" \t\r")
+            if target:
+                targets.append(target)
+            i = end + 1
+            continue
+        if command in "eE":
+            writes = True
+            newline = script.find("\n", i + 1)
+            i = n if newline == -1 else newline + 1
+            continue
         if command == "s":
             if i + 1 >= n:
                 i += 1
@@ -872,8 +1004,17 @@ def _sed_script_writes(script: str) -> bool:
                     break
                 j += 1
             while j < n and script[j] not in "\n;":
-                if script[j] in "wWeE":
-                    return True
+                if script[j] in "wW":
+                    writes = True
+                    newline = script.find("\n", j + 1)
+                    end = n if newline == -1 else newline
+                    target = script[j + 1 : end].strip(" \t\r")
+                    if target:
+                        targets.append(target)
+                    j = end
+                    break
+                if script[j] in "eE":
+                    writes = True
                 j += 1
             i = j + 1
             continue
@@ -887,7 +1028,11 @@ def _sed_script_writes(script: str) -> bool:
         while i < n and script[i] not in "\n;":
             i += 1
         i += 1
-    return False
+    return writes, targets
+
+
+def _sed_script_writes(script: str) -> bool:
+    return _parse_sed_script(script)[0]
 
 
 def sed_script_writes(tokens: list[str]) -> bool:
@@ -896,6 +1041,17 @@ def sed_script_writes(tokens: list[str]) -> bool:
         return False
     scripts, _files = _sed_operands(tokens)
     return any(_sed_script_writes(script) for script in scripts)
+
+
+def sed_script_write_targets(tokens: list[str]) -> list[str]:
+    """File targets written by sed ``w``/``W`` commands or ``s///w`` flags."""
+    if not tokens or normalize_binary(tokens[0]) not in _SED:
+        return []
+    scripts, _files = _sed_operands(tokens)
+    targets: list[str] = []
+    for script in scripts:
+        targets.extend(_parse_sed_script(script)[1])
+    return targets
 
 
 def find_mutates(tokens: list[str]) -> bool:
@@ -1069,8 +1225,11 @@ def _command_targets(tokens: list[str], is_directory: Callable[[str], bool] | No
         return copy_destination(tokens, is_directory=is_directory)
     if binary in _DELETE:
         return _non_option_operands(rest)
-    if binary in _SED and sed_inplace(tokens):
-        return _sed_targets(tokens)
+    if binary in _SED:
+        targets = sed_script_write_targets(tokens)
+        if sed_inplace(tokens):
+            targets.extend(_sed_targets(tokens))
+        return targets
     return []
 
 
