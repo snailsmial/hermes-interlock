@@ -9,6 +9,49 @@ from roleguard_support import LEGACY_KEYS, PLUGIN, ROLE_CONFIG, FakeCtx, make_po
 # ------------------------------------------------------------------ role lookup
 
 
+def test_profile_name_resolves_like_the_host_sources():
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x"}) == "x"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x/"}) == "x"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes/profiles/x", "HERMES_PROFILE": "y"}) == "y"
+    assert (
+        PLUGIN.profile_name(
+            {"HERMES_HOME": "/home/u/.hermes/profiles/x", "HERMES_PROFILE": "y", "HERMES_PROFILE_NAME": "z"}
+        )
+        == "z"
+    )
+    assert PLUGIN.profile_name({"HERMES_HOME": "/home/u/.hermes"}) == "default"
+    assert PLUGIN.profile_name({}) == "default"
+    # Only a direct child of the profiles root is a profile home.
+    assert PLUGIN.profile_name({"HERMES_HOME": "/srv/profiles/ops"}) == "ops"
+    assert PLUGIN.profile_name({"HERMES_HOME": "/srv/profiles/ops/.hermes"}) == "default"
+
+
+def test_legacy_worker_profiles_only_does_not_make_default_an_operator(host):
+    root, _, env = host
+    cfg = Config.from_mapping({"worker_profiles": ["builder"], "scratch_roots": [env["TMPDIR"]]})
+    assert not cfg.config_errors
+    assert cfg.operator_profiles == ()
+    pol = Policy(cfg, root=root, env=env)
+    assert pol.evaluate("read_file", {"path": str(root / "x")}, "default").code == "UNMAPPED_PROFILE"
+
+
+def test_roles_only_config_does_not_make_default_an_operator(tmp_path):
+    cfg = Config.from_mapping({"roles": {"builder": {"profiles": ["builder"], "mode": "rw"}}})
+    assert cfg.operator_profiles == ()
+    pol = Policy(
+        cfg,
+        root=tmp_path,
+        env={"HERMES_KANBAN_WORKSPACE": str(tmp_path), "TMPDIR": str(tmp_path / "tmp")},
+    )
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "default").code == "UNMAPPED_PROFILE"
+
+
+def test_roles_with_operator_profiles_do_not_warn_that_the_exemption_is_ignored(host):
+    pol = make_role_policy(host)
+    assert not any("operator_profiles" in message for message in pol.config.config_warnings)
+    assert pol.is_operator("default")
+
+
 def test_roles_come_from_config(host):
     pol = make_role_policy(host)
     assert pol.role_of("orchestrator").name == "orchestrator"
@@ -461,6 +504,8 @@ def test_readonly_role_denies_shell_writes_and_code_tools(host):
         pol.evaluate("execute_code", {"code": "open('/tmp/x','w').write('x')"}, "reviewer").code == "READONLY_PROFILE"
     )
     assert pol.evaluate("terminal", {"command": "git status"}, "reviewer").allowed
+    for command in ("x=$(git log 2>&1)", "x=`git log 2>&1`"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
 
 
 def test_roles_block_plus_legacy_keys_warns_about_the_dropped_mapping(host):

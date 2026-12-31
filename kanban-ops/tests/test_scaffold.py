@@ -104,6 +104,20 @@ def test_unknown_role_does_not_create_any_directory(tmp_path):
     assert not project.exists()
 
 
+def test_reviewer_guidance_uses_role_permitted_gate_commands(roots):
+    hermes_root, project = roots
+    build(hermes_root, project, verify_command="make check")
+    contract = (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert "`reviewer` reads and runs the verify command" not in contract
+    reviewer_block = contract[contract.index("- `reviewer` reads") :].split("\n- ", 1)[0]
+    assert "allowlist" in reviewer_block
+    assert "hermes gate verify" in reviewer_block
+    soul = (hermes_root / ".agents" / "reviewer" / "SOUL.md").read_text(encoding="utf-8")
+    assert "role allowlist" in soul
+    assert "hermes gate verify" in soul
+    assert "Run the project's verify command when the policy allows it" not in soul
+
+
 def test_contract_names_the_base_branch_verify_command_and_no_push_rule(roots):
     hermes_root, project = roots
     build(hermes_root, project, base_branch="chore/dev-setup", verify_command="make check && make validate")
