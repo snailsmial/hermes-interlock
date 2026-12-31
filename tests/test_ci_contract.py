@@ -162,14 +162,15 @@ def test_plugin_validate_keeps_required_contexts_and_schedules_latest_hermes() -
         assert "name" not in jobs[name]
         assert jobs[name]["strategy"]["matrix"]["subdir"] == MODULES
     latest = {name: job for name, job in jobs.items() if "latest" in name}
-    assert len(latest) == 1
-    _name, job = next(iter(latest.items()))
-    assert "schedule" in str(job.get("if", ""))
-    assert job["strategy"]["matrix"]["subdir"] == MODULES
-    runs = _run_text(job)
-    assert "NousResearch/hermes-agent" in runs
-    assert "releases/latest" in runs
-    assert "v0.23.6" not in yaml.safe_dump(job)
+    assert {job["runs-on"] for job in latest.values()} == {"ubuntu-latest", "windows-latest"}
+    for job in latest.values():
+        assert "schedule" in str(job.get("if", ""))
+        assert "pull_request" not in str(job.get("if", ""))
+        assert job["strategy"]["matrix"]["subdir"] == MODULES
+        runs = _run_text(job)
+        assert "NousResearch/hermes-agent" in runs
+        assert "releases/latest" in runs
+        assert "v0.23.6" not in yaml.safe_dump(job)
 
 
 def test_release_versions_are_raised_above_the_stale_base() -> None:
