@@ -8,7 +8,6 @@ of the shell, process-tree and key-permission rules chosen for ``worktree-gate``
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import threading
@@ -26,6 +25,41 @@ LOCK_POLL_SECONDS = 0.05
 SHELL_ENV = "HERMES_GATE_SHELL"
 
 _WINDOWS_SHELL_REJECT = frozenset({"cmd", "cmd.exe", "command.com", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_WINDOWS_WSL_DIRECTORIES = frozenset({"system32", "sysnative", "windowsapps"})
+_WINDOWS_GIT_SHELLS = (
+    ("Git", "bin", "bash.exe"),
+    ("Git", "usr", "bin", "sh.exe"),
+    ("Programs", "Git", "bin", "bash.exe"),
+)
+
+
+def _windows_shell_allowed(candidate: Path) -> bool:
+    name = candidate.name.lower()
+    if name in _WINDOWS_SHELL_REJECT:
+        return False
+    # security: System32/Sysnative/WindowsApps bash.exe launches WSL, not a POSIX shell for the host
+    return not (name == "bash.exe" and candidate.parent.name.lower() in _WINDOWS_WSL_DIRECTORIES)
+
+
+def _windows_bare_shell_name(configured: str) -> bool:
+    return not any(separator in configured for separator in ("/", "\\"))
+
+
+def _windows_path_candidates(name: str, path_value: str) -> list[Path]:
+    names = [name]
+    # platform: native Windows resolves bare names through PATHEXT; only .exe is a POSIX shell
+    if not name.lower().endswith(".exe"):
+        names.append(f"{name}.exe")
+    candidates: list[Path] = []
+    for raw in path_value.split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry or not Path(entry).is_absolute():
+            continue
+        for candidate_name in names:
+            candidate = Path(entry) / candidate_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                candidates.append(candidate)
+    return candidates
 
 
 class PosixPlatform:
@@ -338,34 +372,36 @@ class WindowsPlatform:
 
     def resolve_shell(self, env: Mapping[str, str] | None = None) -> str:
         source = os.environ if env is None else env
+        path = source.get("PATH", "")
         configured = (source.get(SHELL_ENV) or "").strip()
         if configured:
-            candidate = Path(configured).expanduser()
-            if not candidate.is_file():
-                found = shutil.which(configured, path=source.get("PATH", ""))
-                candidate = Path(found) if found else candidate
-            if not candidate.is_file():
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
-            if candidate.name.lower() in _WINDOWS_SHELL_REJECT:
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
-            return str(candidate)
-        path = source.get("PATH", "")
-        for name in ("sh.exe", "bash.exe"):
-            found = shutil.which(name, path=path)
-            if found and Path(found).name.lower() not in _WINDOWS_SHELL_REJECT:
-                return found
+            if not _windows_bare_shell_name(configured):
+                candidate = Path(configured).expanduser()
+                if not candidate.is_absolute() or not candidate.is_file():
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
+                if not _windows_shell_allowed(candidate):
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
+                return str(candidate)
+            candidates = _windows_path_candidates(configured, path)
+            for candidate in candidates:
+                if _windows_shell_allowed(candidate):
+                    return str(candidate)
+            detail = "is not a POSIX shell" if candidates else "is not an executable file"
+            raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} {detail}")
         roots = [source.get(name) for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA")]
         for root in roots:
             if not root:
                 continue
-            base = Path(root)
-            for relative in (
-                ("Git", "bin", "bash.exe"),
-                ("Git", "usr", "bin", "sh.exe"),
-                ("Programs", "Git", "bin", "bash.exe"),
-            ):
+            base = Path(str(root).strip().strip('"'))
+            if not base.is_absolute():
+                continue
+            for relative in _WINDOWS_GIT_SHELLS:
                 candidate = base.joinpath(*relative)
-                if candidate.is_file():
+                if candidate.is_file() and _windows_shell_allowed(candidate):
+                    return str(candidate)
+        for name in ("sh.exe", "bash.exe"):
+            for candidate in _windows_path_candidates(name, path):
+                if _windows_shell_allowed(candidate):
                     return str(candidate)
         raise ContractError(
             "POSIX_SHELL_MISSING",
