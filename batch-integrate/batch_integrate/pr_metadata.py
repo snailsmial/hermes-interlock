@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import config, gitcmd
 from .errors import ContractError
-from .manifest import BoardManifest
+from .manifest import BoardManifest, overlay_blob_bytes
 from .receipt_store import Receipt
 
 CONVENTIONAL_TITLE = re.compile(
@@ -163,6 +163,21 @@ def open_pull_request(
 def target_ref(board: BoardManifest) -> str:
     """``integrate.pr_metadata.base_ref`` overrides the manifest base ref for the PR."""
     return str(board.pr_metadata.get("base_ref") or board.base_ref)
+
+
+def _expected_manifest_digest(board: BoardManifest, settings: config.Settings) -> str:
+    """The digest worktree-gate attests: exact host bytes, plus the overlay blob when merged."""
+    host_bytes = board.path.read_bytes()
+    overlay_bytes = overlay_blob_bytes(board) if settings.allow_repo_overlay else None
+    if overlay_bytes is None:
+        return "sha256:" + hashlib.sha256(host_bytes).hexdigest()
+    digest = hashlib.sha256()
+    digest.update(b"hermes-gate-manifest-v2\0")
+    digest.update(len(host_bytes).to_bytes(8, "big"))
+    digest.update(host_bytes)
+    digest.update(len(overlay_bytes).to_bytes(8, "big"))
+    digest.update(overlay_bytes)
+    return "sha256:" + digest.hexdigest()
 
 
 def labels(board: BoardManifest, settings: config.Settings) -> tuple[str, ...]:
@@ -318,7 +333,7 @@ def build(
 ) -> Metadata:
     """Derive a conventional title and a factual body for one integrated head."""
     settings = settings or config.Settings()
-    expected_manifest = "sha256:" + hashlib.sha256(board.path.read_bytes()).hexdigest()
+    expected_manifest = _expected_manifest_digest(board, settings)
     expected_tree = _git(board.repo_root, "rev-parse", f"{head}^{{tree}}").strip()
     verified: list[Receipt] = []
     candidates: dict[tuple[str, str], list[Receipt]] = {}

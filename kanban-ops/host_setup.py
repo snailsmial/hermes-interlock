@@ -284,7 +284,16 @@ def _role_settings_lines(role: str) -> list[str]:
 ROLE_MODES = frozenset({"readonly", "docs_only", "rw"})
 MODE_RANK = {"readonly": 0, "docs_only": 1, "rw": 2}
 ROLE_KEYS = frozenset(
-    {"profiles", "mode", "write_globs", "scratch_only", "allow_push", "worktree_boundary", "allowed_runners"}
+    {
+        "profiles",
+        "mode",
+        "write_globs",
+        "scratch_only",
+        "allow_push",
+        "worktree_boundary",
+        "allowed_runners",
+        "allowed_tools",
+    }
 )
 OVERRIDE_KEYS = frozenset({"mode", "allow_push"})
 UNMAPPED_POLICIES = frozenset({"deny", "legacy", "warn"})
@@ -322,7 +331,7 @@ _INPUT_KEYS = _BOOL_KEYS | _LIST_KEYS | _MAPPING_KEYS | {"shared_config_path", "
 _LEGACY_ROLE_MODES = {"orchestrator": "docs_only", "scout": "rw", "builder": "rw", "reviewer": "readonly"}
 _IMPLICIT_WORKER_ROLE = "worker"
 _DEFAULT_WORKERS = ("orchestrator", "scout", "builder", "reviewer")
-_DEFAULT_OPERATORS = ("default",)
+_DEFAULT_OPERATORS: tuple[str, ...] = ()
 
 
 def _parse_flag(value: object, field_name: str) -> bool:
@@ -453,6 +462,7 @@ def _validate_role_guard_data(
             allow_push = _parse_flag(spec.get("allow_push", False), f"roles.{name}.allow_push")
             _parse_flag(spec.get("worktree_boundary", True), f"roles.{name}.worktree_boundary")
             _parse_str_list(spec.get("write_globs"), f"roles.{name}.write_globs")
+            _parse_str_list(spec.get("allowed_tools"), f"roles.{name}.allowed_tools")
             if allow_push and mode == "readonly":
                 raise SetupError(f"roles.{name} is read-only but sets allow_push")
             roles[name] = list(profiles)

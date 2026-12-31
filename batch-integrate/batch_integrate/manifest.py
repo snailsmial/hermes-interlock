@@ -279,6 +279,47 @@ def repo_overlay(board: BoardManifest) -> Mapping[str, Any] | None:
     return raw
 
 
+def overlay_blob_bytes(board: BoardManifest) -> bytes | None:
+    """Exact git blob bytes of ``<base_ref>:.hermes/presets/<slug>.json``, if present.
+
+    Mirrors worktree-gate's overlay lookup: no JSON re-serialization and no
+    newline translation, because the receipt's manifest digest covers the blob.
+    """
+    code, stdout, stderr = gitcmd.try_run_bytes(
+        board.repo_root, "rev-parse", "--verify", "--quiet", f"{board.base_ref}^{{commit}}"
+    )
+    if code != 0:
+        detail = stderr or f"exit {code}"
+        raise ContractError(
+            "REF_UNRESOLVED",
+            f"{board.repo_root}: base_ref {board.base_ref!r} does not resolve to a commit ({detail})",
+        )
+    try:
+        commit = stdout.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ContractError("REF_UNRESOLVED", f"{board.repo_root}: base_ref resolution is not UTF-8") from exc
+    if not commit:
+        raise ContractError(
+            "REF_UNRESOLVED", f"{board.repo_root}: base_ref {board.base_ref!r} did not resolve"
+        )
+    relative = OVERLAY_RELATIVE.format(slug=board.slug)
+    code, listing, stderr = gitcmd.try_run_bytes(
+        board.repo_root, "ls-tree", "--full-tree", "--name-only", commit, "--", relative
+    )
+    if code != 0:
+        detail = stderr or f"exit {code}"
+        raise ContractError("MANIFEST_INVALID", f"overlay {board.base_ref}:{relative}: {detail}")
+    if not listing.strip():
+        return None
+    code, blob, stderr = gitcmd.try_run_bytes(
+        board.repo_root, "cat-file", "blob", f"{commit}:{relative}"
+    )
+    if code != 0:
+        detail = stderr or f"exit {code}"
+        raise ContractError("MANIFEST_INVALID", f"overlay {board.base_ref}:{relative}: {detail}")
+    return blob
+
+
 def load_board(board: str, root: Path | None = None, *, settings: Any | None = None) -> BoardManifest:
     """Load ``<hermes_root>/kanban/boards/<board>/orchestration.json`` and its optional overlay."""
     from . import config

@@ -4,12 +4,14 @@ Milestones are ordered so each one is independently useful and independently
 releasable. A milestone is done only when its acceptance criteria are met by a
 command someone can re-run.
 
-Current state: see [STATUS.md](STATUS.md). M0–M4 are complete.
+Current state: see [STATUS.md](STATUS.md). M0–M4 are complete; M5 release is
+in progress (CI and docs blockers cleared, tags and catalog entries pending).
 
 ## M0 — Repository ready to develop (done)
 
 - [x] Monorepo layout, LICENSE (MIT), README with disclosure + threat model
-- [x] `pyproject.toml` lint/test config, CI matrix (ubuntu + macos, py3.11/3.13)
+- [x] `pyproject.toml` lint/test config, CI matrix (ubuntu py3.11–3.14, macos
+      py3.11/3.13, windows py3.13 including repo-root tests)
 - [x] `plugin-validate` workflow pinned to `hermes-agent@v0.23.6`
 - [x] `make check` / `make validate` green, 47 tests
 - [x] CONTRIBUTING.md, docs/STATUS.md, docs/ROADMAP.md, PR template
@@ -74,8 +76,9 @@ Acceptance criteria:
 - [x] Overlay with `env_by_profile` is rejected; conflicting preset yields
       `PRESET_CONFLICT` (tests).
 - [x] A verdict cannot be signed outside the verification process (test).
-- [x] `make check` green on ubuntu and macos in CI (macOS runs on pushes to
-      `dev`/`main` and the schedule; skipped on pull requests).
+- [x] `make check` green on ubuntu and macos in CI (`ubuntu-latest` on Python
+      3.11–3.14 and `macos-latest` on 3.11/3.13, on pushes, pull requests, the
+      weekly schedule and `workflow_dispatch`).
 
 ## M3 — `batch-integrate` (done)
 
@@ -96,10 +99,18 @@ Acceptance criteria:
 
 ## M5 — Release
 
-- [ ] Remote repository, `main` protected, PR required.
-- [ ] Tagged release per module, versioned in `plugin.yaml`.
+- [x] Remote repository, `main` protected, PR required (verified with
+      `gh api repos/<owner>/<repo>/branches/main/protection`).
+- [ ] Tagged release per module, versioned in `plugin.yaml` (versions raised
+      to `role-guard` 0.4.0, `worktree-gate` 0.3.0, `batch-integrate` 0.4.0;
+      tags pending).
 - [ ] Catalog entry per module with pinned 40-hex `sha`, `capabilities` block
       matching reality, and a disclosure paragraph.
+- [ ] Required checks on `dev`/`main` cover `lint`, `manifest-lint`,
+      `test-windows (*)`, `validate-windows (*)`, and the Python versions the
+      README claims (repository setting; see STATUS).
+- [ ] Private vulnerability reporting enabled; `SECURITY.md` and `CHANGELOG.md`
+      in place.
 - [x] README install lines point at the real owner (`snailsmial/hermes-interlock`).
 
 ## Deliberately out of scope

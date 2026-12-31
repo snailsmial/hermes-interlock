@@ -1,37 +1,38 @@
 # Implementation status
 
-Verified state of `dev` at `c919b67` (`M4 kanban ops (#18)`) with the approved
-follow-up batch merged alongside this document: GH #19 (`1c679ee`), GH #20
-(`632611d`), GH #21 (`f288b55`), GH #22 (`7e7f8a3`), GH #23 (`ddc0c9a`),
-GH #24 (`7c3d68b`, `6c53a67`), GH #26 (`ef94906`). Re-run the commands below
-instead of trusting these tables — they are a snapshot, not a contract.
+Verified state of `dev` at `01eb5fc242eb` (`fix: decode Git subprocess output at
+trust boundaries (#59)`), which carries the approved follow-up batch: GH #19
+(`1c679ee`), GH #20 (`632611d`), GH #21 (`f288b55`), GH #22 (`7e7f8a3`), GH #23
+(`ddc0c9a`), GH #24 (`7c3d68b`, `6c53a67`), GH #26 (`ef94906`), PR #28
+(`a1bfd57`) and PR #59 (`01eb5fc`). Re-run the commands below instead of
+trusting these tables — they are a snapshot, not a contract.
 
-Verification snapshot on the `c919b67` base: `make check` gives ruff check clean,
-`ruff format --check` 91 files, and 436 tests (429 per-module plus shared root
-tests); `make validate` passes for all four modules. `make check`'s pytest step
-has one known ambient-environment failure in shells that export the deprecated
-`HERMES_REVIEW_EVIDENCE_KEY_FILE` alias:
+Verification snapshot on the `01eb5fc` tree: `make check` gives ruff check
+clean, `ruff format --check` 111 files, and 841 tests (814 per-module plus 27
+shared root tests); `make validate` passes for all four modules. `make check`'s
+pytest step has one known ambient-environment failure in shells that export the
+deprecated `HERMES_REVIEW_EVIDENCE_KEY_FILE` alias:
 `worktree-gate/tests/test_verify.py::test_verify_cli_negative_paths` deletes
-only the new `HERMES_GATE_EVIDENCE_KEY_FILE`, so it fails there at base
-`c919b67` and passes in a clean environment. The follow-up branches add the
-tests named below. On `dev`, the `ci` and `plugin-validate` workflows have a
-green run for the M4 merge `c919b67` (`gh run list --branch dev`); the macOS
-test job is skipped on pull requests, and the Windows jobs added by GH #23 have
-no hosted green run observed yet, so native Windows support is not claimed.
+only the new `HERMES_GATE_EVIDENCE_KEY_FILE`, so it fails there and passes in a
+clean environment. On `dev`, the `ci` and `plugin-validate` workflows have green
+runs at `01eb5fc`; hosted Windows runs are green (`ci` run 52677333053 and
+`plugin-validate` run 52677333049), but native Windows support is not claimed
+while Windows-specific issues remain open (for example GH #40 and the `msvcrt`
+lock path). macOS `test` jobs run on pull requests as
+`test (macos-latest, 3.11)` and `test (macos-latest, 3.13)`.
 
 ## Module matrix
 
-| Module | Hook | CLI surface | Tests at `c919b67` |
+| Module | Hook | CLI surface | Tests at `01eb5fc` |
 | --- | --- | --- | --- |
-| `role-guard` | `pre_tool_call` | none | 81 |
-| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 13 of 13 commands real (`allowlist` via GH #26) | 225 |
-| `batch-integrate` | none | `hermes integrate run\|pr-metadata\|pr-check` | 53 |
-| `kanban-ops` | none | `hermes flow stats\|observe\|init` | 70 |
+| `role-guard` | `pre_tool_call` | none | 328 |
+| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 13 of 13 commands real (`allowlist` via GH #26) | 291 |
+| `batch-integrate` | none | `hermes integrate run\|pr-metadata\|pr-check` | 83 |
+| `kanban-ops` | none | `hermes flow stats\|observe\|init` | 112 |
 
-Per-module total: 429 tests; the repo-root run collects 436 (includes shared
-contract tests). GH #19–#24 and GH #26 add suites for the platform seams, host
-setup, read protection and `allowlist`; recount on the integrated tree with the
-loop in [How to re-verify](#how-to-re-verify).
+Per-module total: 814 tests; the repo-root run collects 841 (includes shared
+contract tests). Recount on the integrated tree with the loop in
+[How to re-verify](#how-to-re-verify).
 
 ## `role-guard` — implemented (M1 done)
 
@@ -148,7 +149,7 @@ root `tests/test_platform_contract.py` shared contract covers the seams.
 `board_stats.py` (read-only `mode=ro` + `PRAGMA query_only=ON` snapshot),
 `observer.py` (reports each stall transition once through a dedupe state file),
 `scaffold.py` (per-role `SOUL.md` + `role-guard.fragment.yaml`, plan-first
-`AGENTS.md`), two bundled skills registered with `ctx.register_skill()`, and a
+`AGENTS.md`), three bundled skills registered with `ctx.register_skill()`, and a
 bounded (≤4000 char) verification-contract system-prompt section.
 
 `host_setup.py` backs the guided host setup in `hermes flow init` (GH #24,
@@ -159,19 +160,23 @@ Mappings come only from `--map <role>=<profile>` / `--operator <profile>`.
 directory under `profiles/` with an identity marker (`config.yaml`, `.env`,
 `SOUL.md`, `profile.yaml`, `auth.json`, or `state.db`) and no tombstone in
 `profiles/.deleted/` — so empty ghost directories no longer affect `--check`;
-the root `default` profile is always included. It writes
+the root `default` profile is always included. `--check` parses
+`role-guard.yaml` with the real YAML parser and validates the same modes, role
+keys, `unmapped_profile_policy`, `role_overrides`, duplicate keys and custom
+role names that `role-guard` validates; unparseable or non-UTF-8 files
+(including UTF-16) are reported not ready. With `--apply` it writes
 `<hermes_root>/role-guard.yaml`,
 `<hermes_root>/.agents/<role>/SOUL.md` and `role-guard.fragment.yaml`, and a
-missing project `AGENTS.md`; it never writes profile `SOUL.md`/`config.yaml`,
-enables plugins, or runs `gate keygen` — it prints a per-mapping placement step
-for `<HERMES_HOME>/SOUL.md` (copy when absent, merge when a seeded or existing
-file lacks the contract, nothing to do when it already contains it) and the
-install/keygen/enable commands, and `--check` adds a non-blocking `profile
-SOUL.md` item that is ready once each mapped profile contains its role
-contract. Supported
-platforms are `darwin` and `linux`; `win32` stays refused until `role-guard`'s
-Windows path fixes (GH #31, GH #34 in `t_18ae6095`) and `TEMP`/`TMP` scratch
-roots land — documented in `kanban-ops/README.md`.
+missing project `AGENTS.md`; it creates no symlink, never enables plugins,
+never writes profile `SOUL.md`/`config.yaml` and never runs `gate keygen` — it
+prints the per-mapping placement step for `<HERMES_HOME>/SOUL.md` (copy when
+absent, merge when a seeded or existing file lacks the contract, nothing to do
+when it already contains it) and the install/keygen/enable commands, and
+`--check` adds a non-blocking `profile SOUL.md` item that is ready once each
+mapped profile contains its role contract. Supported platforms are `darwin` and
+`linux`; `win32` stays refused until `role-guard`'s Windows path fixes (GH #31,
+GH #34) and `TEMP`/`TMP` scratch roots land — documented in
+`kanban-ops/README.md`.
 
 ## Deliberately not shipped
 
@@ -187,10 +192,13 @@ command in this repository flips a card's state.
 | Gap | State |
 | --- | --- |
 | Verify preset for this repository | none registered in `<hermes_root>/bin/verify-presets.conf`; `make check` / `make validate` are the gate here |
-| Windows hosted CI | `test-windows` and `validate-windows` jobs exist (GH #23); no hosted green run observed yet, so native Windows support is not claimed |
-| `fcntl.flock` / Windows lock seam on CI | POSIX lock path is exercised by the green M4 `ci` run on `dev`; the Windows `msvcrt` lock path (GH #21) awaits a hosted Windows run |
+| Windows hosted CI | hosted Windows runs are green at `01eb5fc` (`ci` 52677333053, `plugin-validate` 52677333049) and `test-windows` now also runs the repo-root `tests`; native Windows support is not claimed while Windows-specific issues (e.g. GH #40) remain open, and `hermes flow init` refuses Windows |
+| `fcntl.flock` / Windows lock seam on CI | POSIX lock path is exercised by the green `ci` run on `dev`; the Windows `msvcrt` lock path (GH #21) runs in `test-windows`; native Windows support is still not claimed while Windows-specific issues remain open |
 | Verify negative-path test in this shell | `test_verify_cli_negative_paths` fails only when `HERMES_REVIEW_EVIDENCE_KEY_FILE` is exported; clean env passes |
-| Release: tags, catalog entry with 40-hex `sha` | none (M5) |
+| Required checks on `dev`/`main` | `lint`, `manifest-lint`, `test-windows (*)`, `validate-windows (*)` and the Python 3.12/3.14 Ubuntu jobs are not yet required repository settings; workflow job names match `main`'s current contexts (`test (macos-latest, 3.11)`, `test (macos-latest, 3.13)`) so a PR into `main` can report them |
+| Private vulnerability reporting | not enabled in repository settings yet; `SECURITY.md` documents the GitHub Security Advisory path |
+| Release: tags, catalog entries with 40-hex `sha` | none (M5); versions raised ahead of tagging (`role-guard` 0.4.0, `worktree-gate` 0.3.0, `batch-integrate` 0.4.0) |
+| Open high-severity issues | listed in [CHANGELOG.md](../CHANGELOG.md) until their fixes merge |
 
 ## How to re-verify
 

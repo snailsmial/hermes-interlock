@@ -20,14 +20,17 @@ module may not import another module's internals.
 ## Local setup
 
 ```bash
-git clone https://github.com/<owner>/hermes-interlock.git
+git clone https://github.com/snailsmial/hermes-interlock.git
 cd hermes-interlock
-python3 -m pip install --upgrade pytest ruff    # the only dev dependencies
-make check                                      # lint + format check + tests
+python3 -m pip install --requirement .github/requirements-ci.txt  # pytest, ruff, PyYAML (pinned)
+make check                                                       # lint + format check + tests
 ```
 
-Python 3.11+ is required (CI covers 3.11 and 3.13). The runtime code of
-`role-guard` and `worktree-gate` is stdlib-only.
+Python 3.11+ is required. CI covers Python 3.11, 3.12, 3.13 and 3.14 on
+Ubuntu, 3.11 and 3.13 on macOS, and 3.13 on Windows. Runtime code is
+stdlib-only except PyYAML: `role-guard`, `worktree-gate` and `batch-integrate`
+declare PyYAML for shared YAML config; tests use `pytest` and PyYAML; nothing
+else is allowed.
 
 ## Every day commands
 
@@ -40,7 +43,10 @@ Python 3.11+ is required (CI covers 3.11 and 3.13). The runtime code of
 | `make validate` | `hermes plugins validate ./<module>` for all four modules |
 
 `make validate` needs a `hermes` CLI on `PATH`; CI pins `hermes-agent@v0.23.6`
-so the validator matches the API generation the manifests declare.
+(the newest validated Hermes release) so the validator matches the API
+generation the manifests declare. A scheduled workflow job validates against
+the latest Hermes release, and pull requests run `pr-check`'s manifest lint so
+a changed module must bump its `plugin.yaml` version.
 
 ## Branches, commits, pull requests
 
@@ -82,7 +88,9 @@ module is published.
 
 - [docs/STATUS.md](docs/STATUS.md) — what is implemented, what is a stub.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — milestones and acceptance criteria.
-- Update both in the same PR that changes implementation status.
+- [SECURITY.md](SECURITY.md) — how to report a vulnerability privately.
+- [CHANGELOG.md](CHANGELOG.md) — release notes and known issues.
+- Update them in the same PR that changes implementation status.
 
 ## License
 

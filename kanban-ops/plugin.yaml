@@ -1,6 +1,6 @@
 name: kanban-ops
 label: Kanban Ops & Workflows
-version: 0.4.0
+version: 0.5.0
 manifest_version: 2
 api_version: 1
 license: MIT

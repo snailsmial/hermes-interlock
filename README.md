@@ -17,6 +17,12 @@ Nothing here patches `hermes-agent`. Kanban is read through SQLite read-only
 
 ## Install
 
+Prerequisites: a Linux or macOS host with `git`, Python 3.11+, and the
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) CLI (`hermes`) on
+`PATH`. The manifests declare `requires_hermes: ">=0.23.6"`; the newest Hermes
+release validated in CI is **v0.23.6** (a weekly scheduled job validates the
+modules against the latest Hermes release).
+
 Each module is a separate plugin directory in this monorepo. Install the three
 host plugins disabled, scaffold the host from `kanban-ops`, then enable the
 gate and `role-guard`. `role-guard` is enabled last because it fails closed:
@@ -41,8 +47,8 @@ hermes flow init \
   --operator <operator-profile> \
   --project . --base-branch dev
 
-# 3. Re-run the same command with --apply appended. It writes, never
-#    overwriting: <hermes_root>/role-guard.yaml,
+# 3. Re-run step 2 with --apply appended (same --map/--operator flags). It
+#    writes, never overwriting: <hermes_root>/role-guard.yaml,
 #    <hermes_root>/.agents/<role>/SOUL.md and role-guard.fragment.yaml,
 #    and a missing project AGENTS.md.
 
@@ -83,9 +89,9 @@ enable `worktree-gate`, run `hermes gate keygen`, then install and enable
 
 | Platform | Status | CI |
 | --- | --- | --- |
-| Linux | Supported | `ubuntu-latest`: lint (`ruff check`, `ruff format --check`), tests on Python 3.11 and 3.13, `hermes plugins validate` + `doctor` per module on 3.13 |
-| macOS | Supported | `macos-latest`: tests on Python 3.13 on pushes to `main`/`dev`, the weekly schedule and `workflow_dispatch`, skipped on pull requests; plugin validation runs on Ubuntu |
-| Windows | Not claimed | `windows-latest`: `test-windows` runs each module's tests and `validate-windows` runs `hermes plugins validate` + `doctor`, both on Python 3.13. The jobs are configured (GH #23), but no hosted Windows run has been observed green yet, so native Windows support is not claimed. `hermes flow init` refuses Windows (`darwin` and `linux` only). |
+| Linux | Supported | `ubuntu-latest`: `lint` (`ruff check`, `ruff format --check`), tests on Python 3.11, 3.12, 3.13 and 3.14, `manifest-lint` on pull requests, and `hermes plugins validate` + `doctor` per module on 3.13 |
+| macOS | Supported | `macos-latest`: `test (macos-latest, 3.11)` and `test (macos-latest, 3.13)` on pushes, pull requests, the weekly schedule and `workflow_dispatch`; plugin validation runs on Ubuntu |
+| Windows | Not claimed | `windows-latest`: `test-windows` runs every module suite plus the repo-root `tests` (including the shared platform-contract test), and `validate-windows` runs `hermes plugins validate` + `doctor`, both on Python 3.13. Hosted Windows runs are green on `dev` (`ci` run 52677333053 and `plugin-validate` run 52677333049 on `01eb5fc`), but native Windows support is not claimed while Windows-specific issues (for example GH #40 and the `msvcrt` lock path) remain open. `hermes flow init` refuses Windows (`darwin` and `linux` only). |
 
 ## Disclosure (what these plugins actually do)
 
@@ -97,8 +103,9 @@ enable `worktree-gate`, run `hermes gate keygen`, then install and enable
   restricted `.hermes/presets/<board>.json` overlay from the base commit. It
   creates/removes `git worktree`s and writes verification logs plus
   HMAC-SHA256 receipts under a host-shared state directory.
-- `batch-integrate` merges branches in a temporary worktree, pushes branches,
-  and calls the `gh` CLI to open PRs only behind `--open-pr`.
+- `batch-integrate` merges card branches in a temporary worktree and derives PR
+  metadata; it **never pushes** or merges a real branch — no command runs
+  `git push` — and calls the `gh` CLI to open PRs only behind `--open-pr`.
 - `kanban-ops` reads board SQLite read-only; `hermes flow observe` is read-only
   by design (the local auto-repair path is intentionally not shipped).
   `hermes flow init` previews by default and writes only with `--apply`
@@ -134,8 +141,16 @@ overwrite an existing key.
 
 ## Development
 
+Runtime code is stdlib-only except PyYAML. `role-guard`, `worktree-gate` and
+`batch-integrate` declare PyYAML in `plugin.yaml` for shared YAML config; no
+other runtime dependency is allowed. Tests need `pytest` and PyYAML; the pinned
+CI tool versions live in [`.github/requirements-ci.txt`](.github/requirements-ci.txt).
+Python 3.11+ is required; CI covers 3.11, 3.12, 3.13 and 3.14 on Ubuntu, 3.11
+and 3.13 on macOS, and 3.13 on Windows.
+
 ```bash
-python3 -m pytest -q          # unit tests for every module
+python3 -m pip install --requirement .github/requirements-ci.txt
+python3 -m pytest -q
 ruff check .
 hermes plugins validate ./role-guard
 ```
@@ -143,15 +158,29 @@ hermes plugins validate ./role-guard
 CI runs on pushes to `main`/`dev`, pull requests, a weekly schedule and
 `workflow_dispatch`:
 
-- `ci` — lint (`ruff check`, `ruff format --check`) on Ubuntu; tests on Ubuntu
-  (Python 3.11 and 3.13), macOS (3.13; skipped on pull requests), and Windows
-  (3.13, one job per module).
+- `ci` — `lint` (`ruff check`, `ruff format --check`) on Ubuntu; `test` on
+  Ubuntu (Python 3.11, 3.12, 3.13 and 3.14) and macOS
+  (`test (macos-latest, 3.11)` and `test (macos-latest, 3.13)`); `test-windows`
+  on Windows (Python 3.13, one job per module plus the repo-root `tests`);
+  `manifest-lint` on pull requests runs `batch-integrate`'s manifest lint so a
+  changed module without a version bump fails CI.
 - `plugin-validate` — `hermes plugins validate` + `doctor` per module
-  subdirectory on Ubuntu, and on Windows in a separate job. The Ubuntu matrix
-  varies only `subdir`, so the `validate (<subdir>)` check names stay stable.
+  subdirectory on Ubuntu at `hermes-agent@v0.23.6`, and on Windows in a separate
+  job. The Ubuntu matrix varies only `subdir`, so the `validate (<subdir>)`
+  check names stay stable. A scheduled job validates against the latest
+  `hermes-agent` release; it is not a required check.
+- Every job installs the pinned tool versions from
+  [`.github/requirements-ci.txt`](.github/requirements-ci.txt); actions are
+  pinned to full commit SHAs.
 
-Windows jobs are configured but no hosted Windows run has been observed green
-yet; native Windows support is not claimed until one is.
+Hosted Windows runs are green on `dev` (`ci` run 52677333053 and
+`plugin-validate` run 52677333049 on `01eb5fc`), but native Windows support is
+not claimed while Windows-specific issues remain open.
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+Release notes and known issues live in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
