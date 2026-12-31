@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 import yaml
-from worktree_gate import evidence, preverify
+from worktree_gate import evidence, manifest, preverify
 
 HEAD = "a" * 40
 PAYLOAD_KEYS = (
@@ -143,6 +143,9 @@ def publish(
     exit_code: int = 0,
     tamper: bool = False,
     foreign_key: bool = False,
+    timed_out: bool = False,
+    ended: float = 2.0,
+    manifest_digest: str | None = None,
 ) -> Path:
     key = workspace["key"]
     signer = b"z" * 32 if foreign_key else key
@@ -153,12 +156,12 @@ def publish(
         preset=preset,
         checks=(preset,),
         commit=commit or workspace["commit"],
-        tree="b" * 40,
-        manifest_digest="sha256:" + "c" * 64,
+        tree=git(workspace["repo"], "rev-parse", f"{commit or workspace['commit']}^{{tree}}").stdout.strip(),
+        manifest_digest=manifest_digest or manifest.load_manifest(workspace["board_dir"] / "orchestration.json").digest,
         exit_code=exit_code,
-        timed_out=False,
+        timed_out=timed_out,
         started=1.0,
-        ended=2.0,
+        ended=ended,
         runner="builder",
     )
     signature = evidence.sign(signer, receipt)
@@ -329,6 +332,44 @@ def test_a_failing_receipt_is_not_a_passing_receipt(workspace):
     (line,) = shadow_lines(workspace)
     assert line["code"] == "receipt-missing"
     assert line["missing"] == ["lint"]
+
+
+@pytest.mark.parametrize("newest", [{"exit_code": 1}, {"timed_out": True}])
+def test_a_newer_failure_outranks_an_older_pass(workspace, newest):
+    publish(workspace, preset="unit")
+    publish(workspace, preset="lint", ended=2.0)
+    publish(workspace, preset="lint", ended=3.0, **newest)
+    hook = enforce({"enforce": True})
+
+    assert hook(**payload()) is not None
+    assert shadow_lines(workspace)[-1]["missing"] == ["lint"]
+
+    publish(workspace, preset="lint", ended=4.0)
+    assert hook(**payload()) is None
+
+
+def test_a_receipt_for_another_manifest_does_not_count(workspace):
+    publish(workspace, preset="unit")
+    publish(workspace, preset="lint", manifest_digest="sha256:" + "c" * 64)
+    hook = enforce({"enforce": True})
+
+    assert hook(**payload()) is not None
+    assert shadow_lines(workspace)[-1]["missing"] == ["lint"]
+
+
+def test_the_overlay_read_is_bounded_like_the_other_git_calls(workspace, monkeypatch: pytest.MonkeyPatch):
+    (workspace["home"] / "worktree-gate.yaml").write_text("allow_repo_overlay: true\n", encoding="utf-8")
+    seen: list[Any] = []
+    real = manifest.run_git
+
+    def spy(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(manifest, "run_git", spy)
+    enforce({"enforce": True})(**payload())
+
+    assert seen and set(seen) == {preverify.GIT_TIMEOUT_SECONDS}
 
 
 def test_empty_changed_paths_never_asks(workspace):

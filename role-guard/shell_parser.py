@@ -535,9 +535,10 @@ def argv(segment: str) -> list[str]:
 
 
 def normalize_binary(token: str) -> str:
-    """Basename of an argv[0], with a Windows ``.exe`` suffix removed."""
-    name = os.path.basename(token.replace("\\", "/"))
-    if name.lower().endswith(".exe"):
+    """Lower-case basename of an argv[0], with a Windows ``.exe`` suffix removed."""
+    # platform: Windows and default macOS volumes run `GIT.EXE` and `Git` as `git`
+    name = os.path.basename(token.replace("\\", "/")).lower()
+    if name.endswith(".exe"):
         name = name[:-4]
     return name
 

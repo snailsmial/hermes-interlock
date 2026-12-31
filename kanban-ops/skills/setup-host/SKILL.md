@@ -3,7 +3,7 @@ name: setup-host
 description: Guide a host operator through kanban-ops host setup without configuring the guard yourself.
 version: 1.0.0
 license: MIT
-platforms: [linux, macos]
+platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [kanban, setup, host, roles]

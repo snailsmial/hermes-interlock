@@ -9,6 +9,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "MANIFEST_INVALID": "orchestration.json failed validation.",
     "MANIFEST_UNSUPPORTED_VERSION": "schema_version is not supported by this build.",
     "BRANCH_UNKNOWN": "A card branch does not resolve to a commit.",
+    "REF_UNRESOLVED": "The board's base_ref does not resolve to a commit.",
     "PRESET_UNKNOWN": "Preset name is not declared by the board manifest.",
     "WORKTREE_CREATE_FAILED": "git worktree add failed; no partial worktree was left behind.",
     "MERGE_CONFLICT": "Merging the card branches conflicted; the integration was aborted.",

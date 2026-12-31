@@ -67,7 +67,8 @@ overwrites an existing file. It builds `role-guard.yaml` only from explicit
 host profile it lists (always including the root `default` profile) must be
 named for `--check` to report ready. It prints the plugin install, `gate keygen`
 and enable commands for you to run (enabling `role-guard` last) and never
-executes them; it supports macOS (`darwin`) and Linux only.
+executes them; it supports macOS (`darwin`), Linux and
+Windows (`win32`, pilot stage).
 
 Two fail-closed outcomes are intended but surprising on a first install:
 enabling `role-guard` without a valid role config (`<hermes_root>/role-guard.yaml`
@@ -91,7 +92,7 @@ enable `worktree-gate`, run `hermes gate keygen`, then install and enable
 | --- | --- | --- |
 | Linux | Supported | `ubuntu-latest`: `lint` (`ruff check`, `ruff format --check`), tests on Python 3.11, 3.12, 3.13 and 3.14, `manifest-lint` on pull requests, and `hermes plugins validate` + `doctor` per module on 3.13 |
 | macOS | Supported | `macos-latest`: `test (macos-latest, 3.11)` and `test (macos-latest, 3.13)` on pushes, pull requests, the weekly schedule and `workflow_dispatch`; plugin validation runs on Ubuntu |
-| Windows | Not claimed | `windows-latest`: `test-windows` runs every module suite plus the repo-root `tests` (including the shared platform-contract test), and `validate-windows` runs `hermes plugins validate` + `doctor`, both on Python 3.13. Hosted Windows runs are green on `dev` (`ci` run 52677333053 and `plugin-validate` run 52677333049 on `01eb5fc`), but native Windows support is not claimed while Windows-specific issues (for example GH #40 and the `msvcrt` lock path) remain open. `hermes flow init` refuses Windows (`darwin` and `linux` only). |
+| Windows | Pilot | `windows-latest`: `test-windows` runs every module suite plus the repo-root `tests` (including the shared platform-contract test), and `validate-windows` runs `hermes plugins validate` + `doctor`, both on Python 3.13. Hosted Windows runs are green on `dev` (`ci` run 52677333053 and `plugin-validate` run 52677333049 on `01eb5fc`), but no install on a real Windows host has been recorded yet, so full native support is not claimed: start with one pilot host. `hermes flow init` accepts `win32`. |
 
 ## Disclosure (what these plugins actually do)
 
@@ -167,15 +168,16 @@ CI runs on pushes to `main`/`dev`, pull requests, a weekly schedule and
 - `plugin-validate` — `hermes plugins validate` + `doctor` per module
   subdirectory on Ubuntu at `hermes-agent@v0.23.6`, and on Windows in a separate
   job. The Ubuntu matrix varies only `subdir`, so the `validate (<subdir>)`
-  check names stay stable. A scheduled job validates against the latest
-  `hermes-agent` release; it is not a required check.
+  check names stay stable. Scheduled jobs, which can also be started by
+  hand, validate against the latest `hermes-agent` release on Ubuntu and
+  Windows; they are not required checks.
 - Every job installs the pinned tool versions from
   [`.github/requirements-ci.txt`](.github/requirements-ci.txt); actions are
   pinned to full commit SHAs.
 
 Hosted Windows runs are green on `dev` (`ci` run 52677333053 and
-`plugin-validate` run 52677333049 on `01eb5fc`), but native Windows support is
-not claimed while Windows-specific issues remain open.
+`plugin-validate` run 52677333049 on `01eb5fc`), but Windows stays at
+the pilot stage until an install on a real host is recorded.
 
 ## Security
 

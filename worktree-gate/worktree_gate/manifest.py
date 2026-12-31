@@ -395,13 +395,15 @@ def load_schema(kind: str) -> dict[str, Any]:
     return load_json(schema_path(kind))
 
 
-def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
+def load_overlay(repo_root: Path, base_ref: str, board: str, *, timeout: float | None = None) -> Overlay | None:
     """Read ``<base_ref>:.hermes/presets/<board>.json`` from git, if the path exists at that commit.
 
     Only an absent path at a resolvable base ref means "no overlay"; an
-    unresolvable ref or unreadable blob fails closed.
+    unresolvable ref or unreadable blob fails closed. ``timeout`` bounds each git call.
     """
-    resolved = run_git(["-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"])
+    resolved = run_git(
+        ["-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], timeout=timeout
+    )
     if resolved.returncode != 0:
         detail = resolved.stderr.decode("utf-8", errors="replace").strip()
         raise ContractError(
@@ -413,7 +415,9 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
     spec = f"{base_ref}:.hermes/presets/{board}.json"
     relative = f".hermes/presets/{board}.json"
     listing = decode_output(
-        run_git(["-C", str(repo_root), "ls-tree", "--full-tree", "--name-only", commit, "--", relative]),
+        run_git(
+            ["-C", str(repo_root), "ls-tree", "--full-tree", "--name-only", commit, "--", relative], timeout=timeout
+        ),
         code="MANIFEST_INVALID",
     )
     if listing.returncode != 0:
@@ -421,7 +425,7 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
         raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {detail}")
     if not listing.stdout.strip():
         return None
-    blob = run_git(["-C", str(repo_root), "cat-file", "blob", f"{commit}:{relative}"])
+    blob = run_git(["-C", str(repo_root), "cat-file", "blob", f"{commit}:{relative}"], timeout=timeout)
     if blob.returncode != 0:
         detail = blob.stderr.decode("utf-8", errors="replace").strip() or f"exit {blob.returncode}"
         raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {detail}")

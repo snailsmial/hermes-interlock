@@ -761,6 +761,8 @@ def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
         task="t1",
         repo=repo,
         commit="a" * 40,
+        tree="b" * 40,
+        manifest_digest="sha256:" + "c" * 64,
         required=("unit",),
         root=tmp_path,
         state_dir=tmp_path / "state",

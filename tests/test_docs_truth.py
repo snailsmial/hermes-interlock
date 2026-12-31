@@ -122,7 +122,8 @@ def test_security_and_changelog_cover_private_reporting_and_release_notes() -> N
     assert "public issue" in security
     changelog = _read("CHANGELOG.md")
     assert "Unreleased" in changelog
-    assert "0.4.0" in changelog
-    assert "0.3.0" in changelog
+    for module in ("role-guard", "worktree-gate", "batch-integrate", "kanban-ops"):
+        version = re.search(r"^version: (\S+)$", _read(f"{module}/plugin.yaml"), re.MULTILINE).group(1)
+        assert re.search(rf"`{module}`\s+`{re.escape(version)}`", changelog), f"{module} {version} missing"
     for number in HIGH_SEVERITY_ISSUES:
         assert f"#{number}" in changelog, f"GH #{number} missing from release notes"

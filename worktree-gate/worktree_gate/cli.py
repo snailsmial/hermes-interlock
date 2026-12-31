@@ -694,12 +694,6 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return 1 if report["rejected"] else 0
 
 
-def _receipt_priority(item: Mapping[str, Any]) -> tuple[float, str]:
-    raw = item.get("recorded_at")
-    stamp = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else float("-inf")
-    return (-stamp, str(item.get("path", "")))
-
-
 def _blocks_task(item: Mapping[str, Any], board: str, task: str) -> bool:
     item_board = item.get("board")
     item_task = item.get("task")
@@ -736,24 +730,12 @@ def cmd_review_run(args: argparse.Namespace) -> int:
     )
     findings: list[dict[str, Any]] = []
     for preset in required:
-        candidates = [
-            item
-            for item in report["verified"]
-            if item["preset"] == preset
-            and (
-                item.get("version") == 1
-                or (
-                    item.get("manifest") == expected_manifest
-                    and (not expected_tree or item.get("tree") == expected_tree)
-                )
-            )
-        ]
-        newest = min(candidates, key=_receipt_priority) if candidates else None
-        if newest is not None and newest["exit_code"] == 0 and not newest.get("timed_out"):
+        newest = evidence.deciding_receipt(report["verified"], preset, manifest=expected_manifest, tree=expected_tree)
+        if newest is not None and evidence.passes(newest):
             findings.append({"preset": preset, "status": "verified", "receipt": newest["path"]})
         else:
-            findings.append({"preset": preset, "status": "failing" if candidates else "missing", "receipt": None})
-            if candidates and loaded.presets[preset].fail_fast:
+            findings.append({"preset": preset, "status": "failing" if newest else "missing", "receipt": None})
+            if newest and loaded.presets[preset].fail_fast:
                 break
     blocking = [item for item in report["rejected"] if _blocks_task(item, board, task)]
     ready = all(item["status"] == "verified" for item in findings) and not blocking

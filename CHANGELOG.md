@@ -15,8 +15,28 @@ release yet; entries below describe the state on `dev` at `01eb5fc`.
   pinned CI tool versions in `.github/requirements-ci.txt`, a `manifest-lint`
   pull-request job, and a scheduled validation against the latest Hermes
   release.
-- Module versions raised ahead of the first release: `role-guard` `0.4.0`,
-  `worktree-gate` `0.3.0`, `batch-integrate` `0.4.0`.
+- Module versions raised ahead of the first release: `role-guard` `0.5.0`,
+  `worktree-gate` `0.3.1`, `batch-integrate` `0.4.1`, `kanban-ops` `0.6.0`.
+- `role-guard` checks scripts passed to `sh -c`, `eval`, `cmd /c` and
+  `powershell`/`pwsh` by the same rules as the outer command, and denies ones it
+  cannot read with `NESTED_SHELL`.
+- `hermes flow init` accepts Windows (`win32`), at the pilot stage.
+- Validation against the latest Hermes release also runs on Windows and can be
+  started by hand.
+
+### Fixed
+
+- `role-guard`: `TEMP` and `TMP` are scratch roots on Windows; a contract file
+  that is a symlink stays protected under both names; unrecognised MCP tools get
+  the contract checks; binary names match regardless of case.
+- `worktree-gate`: `pre_verify` lets the newest receipt for the current manifest
+  and tree decide, so an old pass no longer hides a newer failure.
+- `role-guard`: commands started by `xargs` or `winpty`, direct `setx`, `xcopy`
+  and `robocopy` calls, and MCP shell tools that take arguments as a list are
+  checked.
+- `worktree-gate`: reading the repository overlay in `pre_verify` has a timeout.
+- `kanban-ops`: `hermes flow init --check` rejects a malformed `allowed_runners`.
+- `batch-integrate`: `REF_UNRESOLVED` is listed in the error table.
 
 ### Changed
 

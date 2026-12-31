@@ -73,7 +73,7 @@ Hermes profiles to a wired role setup. It writes files only with `--apply` and
 prints — never executes — the plugin install, `hermes gate keygen`, and plugin
 enable commands (with enabling `role-guard` last).
 
-1. **Preflight (read-only):** checks the OS (supported: `darwin`, `linux`),
+1. **Preflight (read-only):** checks the OS (supported: `darwin`, `linux`, `win32`),
    the installed `hermes --version` against the manifest's `requires_hermes`,
    `git`, optional `gh`, and whether `role-guard.yaml` already exists. A
    blocking failure stops before any preview or write and exits 2.
@@ -146,18 +146,10 @@ what the check expects.
 
 ### Windows
 
-`hermes flow init` refuses `win32` on purpose. If the platform preflight is
-bypassed, `--apply` writes its files on Windows, but the host is not safe yet:
-
-- `role-guard` Windows path handling is still open: GH #31 (Git Bash `/c/...`,
-  `~`, `$VAR`, and junction path rules) and GH #34 (`git.exe` and wrapper
-  bypasses) are tracked in `t_18ae6095`.
-- The scout role's `scratch_roots` are POSIX paths and `role-guard` reads only
-  `TMPDIR`; writes to `%TEMP%` give `SCRATCH_ONLY` until `TEMP` and `TMP` are
-  added to the Windows scratch roots.
-
-The platform check stays blocking and the bundled `setup-host` skill stays
-Linux/macOS until those role-guard fixes land.
+`hermes flow init` accepts `win32`. Windows is at the pilot stage: hosted CI
+covers it, but no install on a real Windows host has been recorded yet. Install
+Git for Windows first, because `worktree-gate` runs presets through its shell,
+and roll out to one host before the others.
 
 `hermes flow init` writes exactly these files and nothing else:
 

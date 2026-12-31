@@ -186,7 +186,9 @@ Reads and writes share one canonicaliser: shell `$VAR`/`${VAR}` and `~` are
 expanded, Windows MSYS/Cygwin drive prefixes (`/c/...`, `/cygdrive/c/...`) map to
 `C:/...`, relative paths join against the directory the host actually uses, and
 links/junctions are resolved before the scratch and workspace exemptions and
-before path matching. `write_file` and `echo x >` therefore get the same
+before path matching. On Windows, `TEMP` and `TMP` are scratch roots next to
+`TMPDIR`. A contract file that is itself a link is protected under both its own
+name and the name of its target. `write_file` and `echo x >` therefore get the same
 decision for the same canonical path. The directory argument a call carries
 follows the host: built-in file tools (including V4A patch headers) ignore
 `workdir`/`cwd`/`working_directory` and resolve against the process directory,
@@ -237,8 +239,19 @@ are skipped so body text cannot hide a later command, while a heredoc read by a
 shell interpreter on its opening line (`bash <<'EOF'`, `bash <<'EOF' || exit 1`,
 `sh`, …) has its body parsed as shell text, and a missing heredoc terminator
 leaves the remaining lines parsed as commands. It is still a parser, not a
-sandbox: command substitution, `sh -c` strings and code run by interpreters
-remain best-effort limits.
+sandbox: command substitution and code run by interpreters remain best-effort
+limits.
+
+`nested_shell.py` reads scripts passed to another shell as text: `sh -c` (and
+`bash`, `zsh`, `dash`, `ksh`), `eval`, `cmd /c`, and `powershell`/`pwsh`
+`-Command` or `-EncodedCommand`. Common `cmd` commands and PowerShell cmdlets
+are rewritten as the equivalent POSIX command, then judged by the same rules as
+the outer command. A script that cannot be decoded, or shells nested more than
+six deep, is denied with `NESTED_SHELL`. Script files (`-File`, `build.ps1`),
+values built at run time and unlisted cmdlets or .NET calls are not resolved.
+`setx`, `xcopy`, `robocopy` and commands started by `xargs` or `winpty` are read
+the same way in every shell. When a contract file is a link, removing or moving
+the directory that holds its target is not detected.
 
 Operator profiles keep the full `_CONTROL_REF` exemption on purpose: an operator
 session has to be able to edit `~/.hermes` (skills, plugins, config). Only the
@@ -274,7 +287,7 @@ Obvious shell commands that name a protected key path (`cat`, `head`, `grep`,
 are also denied with `READ_BLOCKED`, with simple `$VAR` expansion and the
 command's `workdir`; `hermes gate` and the other gate binaries keep access so
 the gate can still use the key. This shell check is **best effort**: globs,
-`cd` chains, command substitution, `sh -c` strings, scripts and env indirection
+`cd` chains, command substitution, scripts and env indirection
 can still name the file in ways the parser does not resolve. It raises the cost
 of a casual read; it is not authentication and not a boundary. Any process
 running as the same OS user can still open the key directly, so enforce file

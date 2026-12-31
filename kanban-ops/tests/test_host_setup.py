@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import host_setup
@@ -24,14 +25,14 @@ def _host(**overrides):
     return host_setup.Host(**values)
 
 
-def test_supported_platforms_pass_and_windows_is_refused():
+def test_supported_platforms_pass_and_others_are_refused():
     darwin = {c.name: c for c in host_setup.preflight_checks(_host(platform="darwin"))}
     linux = {c.name: c for c in host_setup.preflight_checks(_host(platform="linux"))}
     windows = {c.name: c for c in host_setup.preflight_checks(_host(platform="win32"))}
-    assert darwin["platform"].ready and linux["platform"].ready
-    assert not windows["platform"].ready
-    assert "win32" in windows["platform"].reason
-    assert "GH #31" in windows["platform"].reason and "README" in windows["platform"].reason
+    other = {c.name: c for c in host_setup.preflight_checks(_host(platform="freebsd14"))}
+    assert darwin["platform"].ready and linux["platform"].ready and windows["platform"].ready
+    assert not other["platform"].ready
+    assert "freebsd14" in other["platform"].reason
 
 
 def test_hermes_version_must_satisfy_requires_hermes():
@@ -439,11 +440,11 @@ def test_cli_unsupported_platform_stops_before_preview(tmp_path, monkeypatch, ca
     root = tmp_path / "hermes"
     project = tmp_path / "project"
     project.mkdir()
-    _fake_host(monkeypatch, root, platform="win32")
+    _fake_host(monkeypatch, root, platform="freebsd14")
     code = plugin.main(_init_args(root, project, *_mapped_args(), "--apply"))
     out, err = capsys.readouterr()
     assert code == 2
-    assert "unsupported platform" in err and "win32" in err
+    assert "unsupported platform" in err and "freebsd14" in err
     assert "next steps" not in out
     assert not (root / "role-guard.yaml").exists()
     assert not (project / "AGENTS.md").exists()
@@ -595,11 +596,11 @@ def test_cli_check_unsupported_platform_exits_nonzero(tmp_path, monkeypatch, cap
     root = tmp_path / "hermes"
     project = tmp_path / "project"
     project.mkdir()
-    _fake_host(monkeypatch, root, platform="win32")
+    _fake_host(monkeypatch, root, platform="freebsd14")
     code = plugin.main(["init", "--check", "--hermes-root", str(root)])
     out, err = capsys.readouterr()
     assert code == 1
-    assert "not ready: platform" in out and "win32" in out
+    assert "not ready: platform" in out and "freebsd14" in out
     assert "result: not ready" in out
 
 
@@ -927,13 +928,13 @@ def test_placement_flags_missing_source_when_mapped_role_is_not_scaffolded(tmp_p
     assert f"reviewer -> ops: contract source {missing} is missing" in out
 
 
-def test_readme_documents_why_windows_stays_gated():
+def test_readme_documents_windows_as_a_pilot():
     text = (host_setup.PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
     lowered = text.lower()
     assert "windows" in lowered
     assert "win32" in lowered
-    assert "gh #31" in lowered and "gh #34" in lowered
-    assert "temp" in lowered and "tmp" in lowered
+    assert "pilot" in lowered
+    assert "git for windows" in lowered
 
 
 def test_next_step_lines_name_the_real_repository_and_match_the_readme():
@@ -1017,3 +1018,14 @@ def test_cli_check_reports_utf16_config_not_ready_without_traceback(tmp_path, mo
     assert "result: not ready" in out
     assert "UnicodeDecodeError" not in err
     assert "Traceback" not in out
+
+
+@pytest.mark.parametrize("runners", [["verify"], {"hermes": "gate"}, {"hermes": [""]}, {"": ["gate"]}])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_check_rejects_the_runner_shapes_role_guard_rejects(runners, legacy):
+    if legacy:
+        data = {"worker_profiles": ["reviewer"], "reviewer_allowed_runners": runners}
+    else:
+        data = {"roles": {"reviewer": {"profiles": ["r"], "mode": "readonly", "allowed_runners": runners}}}
+    with pytest.raises(host_setup.SetupError, match="allowed_runners"):
+        host_setup.read_config_mappings(json.dumps(data))

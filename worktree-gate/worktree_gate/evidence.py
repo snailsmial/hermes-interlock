@@ -52,7 +52,7 @@ import re
 import secrets
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -233,6 +233,29 @@ def describe(receipt: Mapping[str, Any]) -> dict[str, Any]:
         "timed_out": bool(result.get("timedOut", False)),
         "recorded_at": result.get("recordedAt", receipt.get("recorded_at")),
     }
+
+
+def _recency(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw = item.get("recorded_at")
+    stamp = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else float("-inf")
+    return (-stamp, str(item.get("path", "")))
+
+
+def deciding_receipt(
+    items: Iterable[Mapping[str, Any]], preset: str, *, manifest: str, tree: str
+) -> Mapping[str, Any] | None:
+    """The newest described receipt of ``preset`` for this manifest and tree; it alone decides."""
+    candidates = [
+        item
+        for item in items
+        if item["preset"] == preset
+        and (item.get("version") == 1 or (item.get("manifest") == manifest and (not tree or item.get("tree") == tree)))
+    ]
+    return min(candidates, key=_recency) if candidates else None
+
+
+def passes(item: Mapping[str, Any]) -> bool:
+    return item["exit_code"] == 0 and not item.get("timed_out")
 
 
 def check_receipt(
