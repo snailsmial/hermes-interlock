@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -19,7 +20,7 @@ except ImportError:  # pragma: no cover
 STALL_STATUSES = ("running",)
 DEFAULT_STALL_SECONDS = 900
 KIND_STALL = "stall"
-STATE_VERSION = 1
+STATE_VERSION = 2
 NO_BOARD = "no board"
 
 
@@ -51,22 +52,61 @@ def signature(status: str, started_at: int | None, run_id: int | None) -> str:
     return f"{status}|{start}|{run}"
 
 
-def load_state(path: Path | str) -> dict[str, str]:
+def _state_key(board: Path | str) -> str:
+    return str(Path(board).expanduser().resolve())
+
+
+def _empty_document() -> dict:
+    return {"version": STATE_VERSION, "boards": {}}
+
+
+def _read_document(path: Path | str) -> dict:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    stalls = data.get("stalls") if isinstance(data, dict) else None
-    if not isinstance(stalls, dict):
-        return {}
-    return {str(task): value for task, value in stalls.items() if isinstance(value, str)}
+        return _empty_document()
+    if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
+        return _empty_document()
+    boards = data.get("boards")
+    if not isinstance(boards, dict):
+        return _empty_document()
+    clean: dict[str, dict] = {}
+    for board_key, entry in boards.items():
+        if not isinstance(entry, dict):
+            continue
+        stalls = entry.get("stalls")
+        if not isinstance(stalls, dict):
+            continue
+        clean[str(board_key)] = {
+            "stalls": {str(task): value for task, value in stalls.items() if isinstance(value, str)}
+        }
+    return {"version": STATE_VERSION, "boards": clean}
 
 
-def save_state(path: Path | str, stalls: dict[str, str]) -> bool:
+def load_state(path: Path | str, board: Path | str) -> dict[str, str]:
+    """Stall records for one resolved board path; damaged files read as empty."""
+    entry = _read_document(path)["boards"].get(_state_key(board))
+    if not entry:
+        return {}
+    return dict(entry["stalls"])
+
+
+def save_state(path: Path | str, board: Path | str, stalls: dict[str, str]) -> bool:
+    """Persist one board's stalls atomically, keeping other boards' records."""
     target = Path(path)
-    payload = json.dumps({"version": STATE_VERSION, "stalls": dict(sorted(stalls.items()))}, indent=2) + "\n"
-    if target.is_file() and target.read_text(encoding="utf-8") == payload:
-        return False
+    data = _read_document(target)
+    key = _state_key(board)
+    if stalls:
+        data["boards"][key] = {"stalls": dict(sorted(stalls.items()))}
+    else:
+        data["boards"].pop(key, None)
+    boards = {board_key: entry for board_key, entry in sorted(data["boards"].items())}
+    payload = json.dumps({"version": STATE_VERSION, "boards": boards}, indent=2) + "\n"
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8") == payload:
+            return False
+    except (OSError, ValueError):
+        pass
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w",
@@ -90,17 +130,89 @@ def save_state(path: Path | str, stalls: dict[str, str]) -> bool:
     return True
 
 
-def collect_stalls(conn, now: int, stall_seconds: int) -> tuple[Observation, ...]:
+def _to_epoch(value: object) -> int | None:
+    """Convert a host time column (epoch number, epoch string or ISO-8601) to int seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except (ValueError, OverflowError):
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    try:
+        return int(parsed.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return row is not None
+
+
+def collect_stalls(conn: sqlite3.Connection, now: int, stall_seconds: int) -> tuple[Observation, ...]:
     marks = ", ".join("?" for _ in STALL_STATUSES)
-    rows = conn.execute(
-        "SELECT id, status, started_at, current_run_id, "
-        "COALESCE(last_heartbeat_at, started_at, created_at, 0) AS last_seen "
-        f"FROM tasks WHERE status IN ({marks}) ORDER BY id",
-        STALL_STATUSES,
-    )
+    has_runs = _table_exists(conn, "task_runs")
+    if has_runs:
+        query = (
+            "SELECT t.id, t.status, t.started_at, t.current_run_id, t.last_heartbeat_at, t.created_at, "
+            "r.id, r.started_at, r.last_heartbeat_at "
+            "FROM tasks AS t LEFT JOIN task_runs AS r "
+            "ON r.id = t.current_run_id AND r.task_id = t.id "
+            f"WHERE t.status IN ({marks}) ORDER BY t.id"
+        )
+    else:
+        query = (
+            "SELECT id, status, started_at, current_run_id, last_heartbeat_at, created_at, "
+            "NULL, NULL, NULL "
+            f"FROM tasks WHERE status IN ({marks}) ORDER BY id"
+        )
+    rows = conn.execute(query, STALL_STATUSES)
     found = []
-    for task_id, status, started_at, run_id, last_seen in rows:
-        idle = max(0, int(now) - int(last_seen or 0))
+    for (
+        task_id,
+        status,
+        task_started,
+        run_id,
+        task_heartbeat,
+        task_created,
+        run_row_id,
+        run_started,
+        run_heartbeat,
+    ) in rows:
+        task_start_epoch = _to_epoch(task_started)
+        if run_row_id is not None:
+            run_start_epoch = _to_epoch(run_started)
+            run_heartbeat_epoch = _to_epoch(run_heartbeat)
+            run_candidates = [value for value in (run_start_epoch, run_heartbeat_epoch) if value is not None]
+            last_seen = max(run_candidates) if run_candidates else None
+            effective_start = run_start_epoch if run_start_epoch is not None else task_start_epoch
+        else:
+            last_seen = None
+            effective_start = task_start_epoch
+        if last_seen is None:
+            task_candidates = [
+                value
+                for value in (
+                    _to_epoch(task_heartbeat),
+                    task_start_epoch,
+                    _to_epoch(task_created),
+                )
+                if value is not None
+            ]
+            last_seen = max(task_candidates) if task_candidates else 0
+        idle = max(0, int(now) - last_seen)
         if idle < stall_seconds:
             continue
         found.append(
@@ -109,7 +221,7 @@ def collect_stalls(conn, now: int, stall_seconds: int) -> tuple[Observation, ...
                 task_id=str(task_id),
                 status=str(status),
                 idle_seconds=idle,
-                signature=signature(str(status), started_at, run_id),
+                signature=signature(str(status), effective_start, run_id),
             )
         )
     return tuple(found)
@@ -125,7 +237,7 @@ def observe(
     board_path = Path(board).expanduser()
     state_path = Path(state).expanduser()
     clock = int(time.time() if now is None else now)
-    previous = load_state(state_path)
+    previous = load_state(state_path, board_path)
     if not board_path.is_file():
         return ObserverRun(
             board=board_path, state_path=state_path, board_present=False, suppressed=tuple(sorted(previous))
@@ -159,7 +271,7 @@ def observe(
     emitted = tuple(item for item in observations if previous.get(item.task_id) != item.signature)
     suppressed = tuple(sorted(item.task_id for item in observations if previous.get(item.task_id) == item.signature))
     cleared = tuple(sorted(set(previous) - set(current)))
-    written = save_state(state_path, current) if current != previous else False
+    written = save_state(state_path, board_path, current) if current != previous else False
     return ObserverRun(
         board=board_path,
         state_path=state_path,

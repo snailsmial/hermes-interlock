@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/snailb/hermes-interlock/worktree-gate/schema/orchestration.v2.schema.json",
+  "$id": "https://github.com/snailsmial/hermes-interlock/worktree-gate/schema/orchestration.v2.schema.json",
   "title": "orchestration.json v2",
   "description": "Host-owned board manifest. A v1 file is normalized to this shape in memory; migration is a separate, explicit command.",
   "type": "object",
@@ -29,9 +29,9 @@
       "type": "string"
     },
     "worktree_dir": {
-      "description": "Relative directory holding task worktrees.",
+      "description": "Relative directory holding task worktrees (POSIX or Windows separators; no drive, root or '..').",
       "type": "string",
-      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$)).+$"
+      "pattern": "^(?![A-Za-z]:)(?![\\\\/])(?!(?:.*[\\\\/])?\\.\\.(?:[\\\\/]|$)).+$"
     },
     "branch_prefix": {
       "type": "string",
@@ -65,9 +65,9 @@
           "pattern": "\\S"
         },
         "workdir": {
-          "description": "Relative subdirectory the command runs in.",
+          "description": "Relative subdirectory the command runs in (POSIX or Windows separators; no drive, root or '..'; symlinks leaving the repository are refused at run time).",
           "type": "string",
-          "pattern": "^(?:|(?!/)(?!(.*/)?\\.\\.(/|$)).+)$"
+          "pattern": "^(?:|(?![A-Za-z]:)(?![\\\\/])(?!(?:.*[\\\\/])?\\.\\.(?:[\\\\/]|$)).+)$"
         },
         "timeout_seconds": {
           "description": "0 means the host default; positive timeouts must be 10-7200.",
@@ -99,7 +99,7 @@
           }
         },
         "skip_names": {
-          "description": "Presets this run must skip; sorted, deduplicated, must be declared.",
+          "description": "Presets this run must skip; omitted from required review/verify sets, sorted, deduplicated, must be declared.",
           "type": "array",
           "uniqueItems": true,
           "items": {
@@ -108,11 +108,11 @@
           }
         },
         "fail_fast": {
-          "description": "Stop at the first failing preset.",
+          "description": "Stop inspecting at the first preset with a failing receipt in a review run (missing presets do not stop it).",
           "type": "boolean"
         },
         "max_attempts": {
-          "description": "Attempts per run.",
+          "description": "Attempts per verify run; verify retries a failed or timed-out preset until this limit.",
           "type": "integer",
           "minimum": 1,
           "maximum": 10

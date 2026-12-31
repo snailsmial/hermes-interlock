@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import _platform
 from .errors import ContractError
-from .git_output import decode_output
+from .git_output import decode_output, run_git
 from .manifest import TASK_ID
 
 
@@ -54,7 +54,7 @@ def _oneline(text: str) -> str:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    proc = run_git(["-C", str(repo), *args])
     diagnostic_stdout = args[:2] in {
         ("worktree", "add"),
         ("worktree", "remove"),
@@ -66,7 +66,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _git_dir(git_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(["git", "--git-dir", str(git_dir), *args], capture_output=True, check=False)
+    proc = run_git(["--git-dir", str(git_dir), *args])
     return decode_output(proc, code="WORKTREE_INTERRUPTED")
 
 
@@ -177,12 +177,39 @@ def _ahead_count(repo: Path, base: str, rev: str) -> int:
     return int(proc.stdout.strip() or 0)
 
 
+def repo_is_dirty(repo: Path, *, ignored: bool = False, timeout: float | None = None) -> bool:
+    """Whether the worktree has uncommitted work, visible or hidden from a default ``git status``.
+
+    Explicit flags override ``status.showUntrackedFiles`` and submodule
+    configuration, and hidden index flags (skip-worktree/assume-unchanged) are
+    refused even when ``status`` reports a clean tree. ``--repo`` may name a
+    subdirectory, so the index scan uses the ``:/`` pathspec to cover the whole
+    repository.
+    """
+    args = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
+    if ignored:
+        args.append("--ignored")
+    proc = run_git(["-C", str(repo), *args], timeout=timeout)
+    status = decode_output(proc, code="WORKTREE_INTERRUPTED")
+    if status.returncode != 0:
+        raise _fail("WORKTREE_INTERRUPTED", f"git status in {repo}", status)
+    if status.stdout.strip():
+        return True
+    proc = run_git(["-C", str(repo), "ls-files", "-v", "-z", "--", ":/"], timeout=timeout)
+    flags = decode_output(proc, code="WORKTREE_INTERRUPTED")
+    if flags.returncode != 0:
+        raise _fail("WORKTREE_INTERRUPTED", f"git ls-files in {repo}", flags)
+    for entry in flags.stdout.split("\0"):
+        if not entry:
+            continue
+        tag = entry[0]
+        if tag == "S" or tag.islower():
+            return True
+    return False
+
+
 def _is_dirty(repo: Path, *, ignored: bool = False) -> bool:
-    args = ["status", "--porcelain"] + (["--ignored"] if ignored else [])
-    proc = _git(repo, *args)
-    if proc.returncode != 0:
-        raise _fail("WORKTREE_INTERRUPTED", f"git status in {repo}", proc)
-    return bool(proc.stdout.strip())
+    return repo_is_dirty(repo, ignored=ignored)
 
 
 def _owner(entries: dict[Path, str], branch: str) -> Path | None:

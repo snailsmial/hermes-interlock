@@ -104,3 +104,50 @@ def test_the_platform_seam_carries_the_shared_shell_and_key_rules(
 
     monkeypatch.setattr(platform, "_windows_acl_is_private", unverifiable)
     assert windows.key_permissions_ok(key) is False
+
+
+def _executable_shell(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(("module", "package"), _seam_modules())
+def test_windows_shell_selection_prefers_git_rejects_wsl_and_ignores_cwd(
+    module: str, package: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, errors = _load(module, package)
+    backend = platform.WindowsPlatform()
+    git_bash = _executable_shell(tmp_path / "gitroot" / "Git" / "bin" / "bash.exe")
+    wsl_bash = _executable_shell(tmp_path / "Windows" / "System32" / "bash.exe")
+    path_sh = _executable_shell(tmp_path / "pathbin" / "sh.exe")
+    env = {
+        "ProgramFiles": str(tmp_path / "gitroot"),
+        "PATH": os.pathsep.join([str(wsl_bash.parent), str(path_sh.parent)]),
+    }
+    assert backend.resolve_shell(env) == str(git_bash)
+
+    for directory in ("Sysnative", "WindowsApps"):
+        candidate = _executable_shell(tmp_path / directory / "bash.exe")
+        with pytest.raises(errors.ContractError) as refused:
+            backend.resolve_shell({"PATH": str(candidate.parent)})
+        assert refused.value.code == "POSIX_SHELL_MISSING"
+
+    checkout = tmp_path / "checkout"
+    _executable_shell(checkout / "sh.exe")
+    monkeypatch.chdir(checkout)
+    with pytest.raises(errors.ContractError) as relative_path:
+        backend.resolve_shell({"PATH": "."})
+    assert relative_path.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(errors.ContractError) as current_directory:
+        backend.resolve_shell({"PATH": ".", SHELL_ENV: "sh.exe"})
+    assert current_directory.value.code == "POSIX_SHELL_MISSING"
+
+    bash_exe = _executable_shell(tmp_path / "bashbin" / "bash.exe")
+    assert backend.resolve_shell({"PATH": str(bash_exe.parent), SHELL_ENV: "bash"}) == str(bash_exe)
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(errors.ContractError) as relative_root:
+        backend.resolve_shell({"PATH": "", "ProgramFiles": "gitroot"})
+    assert relative_root.value.code == "POSIX_SHELL_MISSING"

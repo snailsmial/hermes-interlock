@@ -41,15 +41,25 @@ def decode_output(
 
 def try_run(root: Path, *args: str) -> tuple[int, str]:
     """``(exit code, stdout)`` for a read-only git command; stderr is folded into stdout."""
+    code, stdout, stderr = try_run_bytes(root, *args)
+    if code != 0:
+        return code, stderr
+    try:
+        text = stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        raise ContractError("GIT_FAILED", "git stdout is not valid UTF-8") from exc
+    return 0, text
+
+
+def try_run_bytes(root: Path, *args: str) -> tuple[int, bytes, str]:
+    """``(exit code, raw stdout bytes, stderr text)``; preserves exact blob bytes."""
     proc = subprocess.run(
         ["git", "-C", str(root), *args],
         capture_output=True,
         check=False,
         env=_env(),
     )
-    if proc.returncode != 0:
-        return proc.returncode, diagnostic_text(proc.stderr).strip()
-    return 0, decode_output(proc).stdout
+    return proc.returncode, proc.stdout, diagnostic_text(proc.stderr).strip()
 
 
 def run(root: Path, *args: str) -> str:

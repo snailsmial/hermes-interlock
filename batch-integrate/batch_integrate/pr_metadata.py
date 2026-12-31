@@ -14,20 +14,22 @@ files more than one card branch touched.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import config, gitcmd, receipt_store
+from . import config, gitcmd
 from .errors import ContractError
-from .manifest import BoardManifest
+from .manifest import BoardManifest, overlay_blob_bytes
 from .receipt_store import Receipt
 
 CONVENTIONAL_TITLE = re.compile(
     r"^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?!?: \S.*$"
 )
 MAX_SUMMARY_COMMITS = 30
+REVIEW_PRESET = "_review"
 
 
 @dataclass(frozen=True)
@@ -42,10 +44,31 @@ class Metadata:
     presets: tuple[str, ...]
     receipts: tuple[str, ...]
     fallback: bool
+    failures: tuple[tuple[str, int], ...] = ()
 
 
 def _git(root: Path, *args: str) -> str:
     return gitcmd.run(root, *args)
+
+
+def branch_name(ref: str) -> str:
+    """The plain branch name a ref points at, suitable for ``gh --base``."""
+    name = ref.strip()
+    if name.startswith("refs/heads/"):
+        return name[len("refs/heads/") :]
+    if name.startswith("refs/remotes/"):
+        rest = name[len("refs/remotes/") :]
+        return rest.split("/", 1)[1] if "/" in rest else rest
+    if name.startswith("refs/"):
+        return name.rsplit("/", 1)[-1]
+    return name
+
+
+def _refuse_failures(meta: Metadata) -> None:
+    if not meta.failures:
+        return
+    listed = ", ".join(f"{preset}: exit {code}" for preset, code in meta.failures)
+    raise ContractError("EVIDENCE_FAILING", f"signed receipts report failing presets ({listed})")
 
 
 def open_pull_request(
@@ -62,24 +85,51 @@ def open_pull_request(
     body never has to fit in one shell argument, and the file is removed again
     whatever ``gh`` returns. Nothing calls this function unless the caller asked
     for it: PR creation is opt-in and off by default.
+
+    Before ``gh`` runs, the remote branch named by ``head_ref`` must hold the
+    attested commit: a PR must not attest one commit while ``gh`` opens it on
+    an older remote one.
     """
     import subprocess
     import tempfile
 
+    _refuse_failures(meta)
     if not head_ref or not head_ref.strip():
         raise ContractError("HEAD_DRIFT", "open a PR needs --head-branch naming the branch pushed for this commit")
-    ref = head_ref.strip().removeprefix("refs/heads/")
+    ref = branch_name(head_ref)
+    if not ref or ref.startswith("refs/"):
+        raise ContractError("HEAD_DRIFT", f"--head-branch must name a local branch, got {head_ref!r}")
     root = repo_root or Path.cwd()
-    proc = gitcmd.run(root, "rev-parse", "--verify", f"refs/heads/{ref}^{{commit}}")
-    resolved = proc.strip()
+    code, output = gitcmd.try_run(root, "rev-parse", "--verify", f"refs/heads/{ref}^{{commit}}")
+    resolved = output.strip() if code == 0 else ""
     if resolved != meta.commit:
         raise ContractError(
             "HEAD_DRIFT",
             f"branch {ref} is at {resolved or '<absent>'}, but the PR metadata attests {meta.commit}; "
             "push the reviewed commit first",
         )
+    code, output = gitcmd.try_run(root, "ls-remote", "--heads", "origin", f"refs/heads/{ref}")
+    remote_at = ""
+    if code == 0:
+        for line in output.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip() == f"refs/heads/{ref}":
+                remote_at = parts[0].strip()
+                break
+    if remote_at != meta.commit:
+        detail = (
+            f"remote branch origin/{ref} is missing ({output.strip()})"
+            if code != 0
+            else f"remote branch origin/{ref} is at {remote_at or '<absent>'}"
+        )
+        raise ContractError(
+            "HEAD_DRIFT",
+            f"{detail}, but the PR metadata attests {meta.commit}; push the reviewed commit first",
+        )
     command = runner if runner is not None else subprocess.run
-    base = meta.base_ref.removeprefix("refs/heads/")
+    base = branch_name(meta.base_ref)
+    if not base:
+        raise ContractError("HEAD_DRIFT", f"cannot derive a branch name from base_ref {meta.base_ref!r}")
     handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8")
     try:
         handle.write(meta.body)
@@ -113,6 +163,21 @@ def open_pull_request(
 def target_ref(board: BoardManifest) -> str:
     """``integrate.pr_metadata.base_ref`` overrides the manifest base ref for the PR."""
     return str(board.pr_metadata.get("base_ref") or board.base_ref)
+
+
+def _expected_manifest_digest(board: BoardManifest, settings: config.Settings) -> str:
+    """The digest worktree-gate attests: exact host bytes, plus the overlay blob when merged."""
+    host_bytes = board.path.read_bytes()
+    overlay_bytes = overlay_blob_bytes(board) if settings.allow_repo_overlay else None
+    if overlay_bytes is None:
+        return "sha256:" + hashlib.sha256(host_bytes).hexdigest()
+    digest = hashlib.sha256()
+    digest.update(b"hermes-gate-manifest-v2\0")
+    digest.update(len(host_bytes).to_bytes(8, "big"))
+    digest.update(host_bytes)
+    digest.update(len(overlay_bytes).to_bytes(8, "big"))
+    digest.update(overlay_bytes)
+    return "sha256:" + digest.hexdigest()
 
 
 def labels(board: BoardManifest, settings: config.Settings) -> tuple[str, ...]:
@@ -173,8 +238,15 @@ def derive_title(board: BoardManifest, *, head: str, limit: int | None = None) -
 
 
 def _changed_files(board: BoardManifest, branch: str) -> tuple[str, ...]:
-    raw = _git(board.repo_root, "diff", "--name-only", f"{target_ref(board)}...{branch}")
-    return tuple(line.strip() for line in raw.splitlines() if line.strip())
+    raw = _git(
+        board.repo_root,
+        "diff",
+        "-z",
+        "--no-renames",
+        "--name-only",
+        f"{target_ref(board)}...{branch}",
+    )
+    return tuple(name for name in raw.split("\0") if name)
 
 
 def _shared_files(board: BoardManifest, branches: Sequence[str]) -> tuple[str, ...]:
@@ -194,9 +266,16 @@ def _summary(records: Sequence[tuple[str, str]]) -> list[str]:
     return lines
 
 
+def _receipt_priority(receipt: Receipt) -> tuple[float, str]:
+    """Newest receipt first, matching ``hermes gate review-run``; path breaks ties."""
+    stamp = receipt.recorded_at if receipt.recorded_at is not None else float("-inf")
+    return (-stamp, str(receipt.path))
+
+
 def _evidence(
     head: str,
     verified: Sequence[Receipt],
+    failures: Sequence[Receipt],
     ignored: Sequence[Receipt],
     presets: Sequence[str],
 ) -> list[str]:
@@ -210,10 +289,20 @@ def _evidence(
         lines.append("Presets covered: " + ", ".join(f"`{preset}`" for preset in presets) + ".")
     else:
         lines.append(
-            f"**Fallback (pre-receipt path).** No verifiable `worktree-gate` receipt covers `{head[:12]}`, "
-            "so no preset, command, or exit code is claimed here. Run `hermes gate verify` for this commit "
+            f"**Fallback (pre-receipt path).** No passing `worktree-gate` receipt covers `{head[:12]}`, "
+            "so no preset, command, or exit code is claimed here as verified. Run `hermes gate verify` for this commit "
             "and regenerate with `hermes integrate pr-metadata` to cite a receipt."
         )
+    if failures:
+        lines.append("")
+        lines.append(f"Signed `worktree-gate` receipts for `{head[:12]}` report failing presets:")
+        lines.append("")
+        for item in sorted(failures, key=lambda receipt: (receipt.preset, receipt.path.name)):
+            suffix = ", timed out" if item.timed_out else ""
+            lines.append(
+                f"- `{item.preset}`: failed with exit {item.exit_code}{suffix} "
+                f"(keyid `{item.keyid}`, receipt `{item.path.name}`; `EVIDENCE_NONZERO_EXIT`)"
+            )
     if ignored:
         codes = ", ".join(sorted({item.error or "RECEIPT_INVALID" for item in ignored}))
         noun = "receipt was" if len(ignored) == 1 else "receipts were"
@@ -244,18 +333,41 @@ def build(
 ) -> Metadata:
     """Derive a conventional title and a factual body for one integrated head."""
     settings = settings or config.Settings()
-    relevant = tuple(item for item in chain if item.commit == head and item.board in ("", board.slug))
-    verified = receipt_store.for_commit(relevant, head, board=board.slug)
-    ignored = tuple(
-        item if not item.verified else replace(item, verified=False, error="EVIDENCE_NONZERO_EXIT")
-        for item in relevant
-        if not (item.verified and item.exit_code == 0)
-    )
-    presets = tuple(sorted({item.preset for item in verified}))
+    expected_manifest = _expected_manifest_digest(board, settings)
+    expected_tree = _git(board.repo_root, "rev-parse", f"{head}^{{tree}}").strip()
+    verified: list[Receipt] = []
+    candidates: dict[tuple[str, str], list[Receipt]] = {}
+    ignored: list[Receipt] = []
+    for item in chain:
+        if item.commit != head or item.board != board.slug or item.preset == REVIEW_PRESET:
+            continue
+        if not item.verified:
+            ignored.append(item)
+            continue
+        if item.preset not in board.presets:
+            ignored.append(replace(item, verified=False, error="EVIDENCE_PRESET_UNKNOWN"))
+            continue
+        if item.manifest != expected_manifest:
+            ignored.append(replace(item, verified=False, error="EVIDENCE_MANIFEST_MISMATCH"))
+            continue
+        if item.tree != expected_tree:
+            ignored.append(replace(item, verified=False, error="EVIDENCE_TREE_MISMATCH"))
+            continue
+        candidates.setdefault((item.task, item.preset), []).append(item)
+    failing: list[Receipt] = []
+    for key in sorted(candidates):
+        newest = min(candidates[key], key=_receipt_priority)
+        if newest.exit_code == 0 and not newest.timed_out:
+            verified.append(newest)
+        else:
+            failing.append(newest)
+    passing_presets = {item.preset for item in verified}
+    failures = tuple(failing)
+    presets = tuple(sorted(passing_presets))
     cited = tuple(sorted(item.path.name for item in verified))
     sections = required_sections(board, settings)
     summary = _summary(_commits(board, head))
-    evidence = _evidence(head, verified, ignored, presets)
+    evidence = _evidence(head, verified, failures, ignored, presets)
     danger = _danger(board, branches, _shared_files(board, branches))
 
     blocks: list[str] = []
@@ -279,6 +391,7 @@ def build(
         presets=presets,
         receipts=cited,
         fallback=not verified,
+        failures=tuple(sorted({(item.preset, int(item.exit_code or 0)) for item in failures})),
     )
 
 
@@ -292,4 +405,5 @@ def as_json(meta: Metadata) -> Mapping[str, object]:
         "presets": list(meta.presets),
         "receipts": list(meta.receipts),
         "fallback": meta.fallback,
+        "failures": [{"preset": preset, "exit_code": code} for preset, code in meta.failures],
     }

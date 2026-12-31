@@ -29,7 +29,8 @@ all, silently. That is the defect M1 closes.
 
 ## 2. What the host actually permits (primary source: Hermes code in this install)
 
-Verified by reading `/Users/ethan/.hermes/hermes-agent`:
+Verified by reading the host Hermes install (`hermes-agent` checkout under the
+host Hermes root):
 
 - **Block shape is strict and empty messages are dropped.**
   `hermes_cli/plugins.py:1346-1347`: a directive with `action == "block"` and no
@@ -44,7 +45,8 @@ Verified by reading `/Users/ethan/.hermes/hermes-agent`:
   Hooks docs, `Event Hooks` §"Callback exceptions are logged and skipped": a
   raising `pre_tool_call` callback is **fail-open**; only *timeouts* on
   `pre_tool_call` fail closed.
-  Source: `/Users/ethan/.hermes/cache/web/hermes-agent.nousresearch.com-dd24533043.md:470-471`
+  Source: the host's cached copy of the hooks docs page (cached under the
+  Hermes cache directory, lines 470-471)
   (page: <https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks>).
   → The wrapper must catch every exception itself and return an explicit block;
   never rely on raising.
@@ -104,8 +106,8 @@ design below is written against the verified behaviour.
   (<https://www.openpolicyagent.org/docs/latest/management-bundles/>)
 
 Deliberately **not** adopted: OPA/Cedar as a runtime dependency (violates the
-stdlib-only rule and adds a second policy language for one hook); pydantic
-(same reason, and it does not validate defaults unless asked).
+stdlib-only except PyYAML rule and adds a second policy language for one hook);
+pydantic (same reason, and it does not validate defaults unless asked).
 
 ## 4. Decision — M1 design
 

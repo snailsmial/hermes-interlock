@@ -170,6 +170,41 @@ def test_approve_merge_refuses_a_verify_receipt(tmp_path, monkeypatch, capsys):
     assert "verify" in err and "review-run" in err
 
 
+def test_approve_merge_refuses_a_review_receipt_after_overlay_blob_changes(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    overlay = repo / ".hermes" / "presets" / "demo.json"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_text(json.dumps({"presets": {"extra": {"command": "true"}}}), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "overlay")
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    _board(home, repo)
+    (home / "worktree-gate.yaml").write_text("allow_repo_overlay: true\n", encoding="utf-8")
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    _env(monkeypatch, home, state)
+    loaded = cli.load_board("demo", settings=cli.config.load_settings())
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, checks=("lint", "unit", "extra"), manifest_digest=loaded.digest),
+        key,
+    )
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 0
+
+    overlay.write_text(json.dumps({"presets": {"extra": {"command": "false"}}}), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "overlay changed")
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "RECEIPT_INVALID" in err
+    assert "manifest digest" in err
+
+
 def test_approve_merge_refuses_a_head_that_drifted_from_the_receipt(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
@@ -449,3 +484,29 @@ def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeyp
     stored, _ = evidence.read_receipt(Path(decision["review_receipt"]))
     assert stored["resolvedDependencies"]["commit"] == first_head
     assert stored["resolvedDependencies"]["tree"] == first_tree
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["nonce-é", pytest.param("\ud83d\ude00", id="lone-surrogates-from-windows-getwch")],
+)
+def test_approve_merge_refuses_a_non_ascii_nonce_without_a_traceback(tmp_path, monkeypatch, capsys, answer):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    board_path = _board(home, repo)
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
+    _env(monkeypatch, home, state)
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty(answer=answer))
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "ATTESTATION_FAILED" in err
+    assert "Traceback" not in err
+    assert not (state / "attestations" / "demo" / "t1.json").exists()

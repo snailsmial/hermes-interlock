@@ -10,6 +10,6 @@ roles:
     allowed_runners:
       hermes-gate: ["verify", "collect", "review-run"]
       worktree_gate: ["verify", "collect", "review-run"]
-      hermes: ["gate"]
+      hermes: ["verify", "collect", "review-run"]
       verify-preset: ["*"]
       review-run: ["*"]

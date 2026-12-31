@@ -26,6 +26,23 @@ ERROR_TABLE: Final[dict[str, str]] = {
         "No POSIX shell is available to run presets; install Git for Windows or configure HERMES_GATE_SHELL."
     ),
     "PLATFORM_UNSUPPORTED": "This host platform cannot provide the process isolation the run requires.",
+    "CONFIG_INVALID": "A shared configuration file is unreadable or malformed.",
+    "MANIFEST_UNKNOWN_KEY": "The manifest or overlay contains a key this build does not understand.",
+    "OVERLAY_FORBIDDEN": "Repo overlay may only set command, workdir and timeout_seconds.",
+    "PRESET_CONFLICT": "Preset name exists in both the host manifest and the repo overlay.",
+    "PROFILE_REQUIRED": "No profile name: set HERMES_PROFILE to a profile the preset names.",
+    "LOCK_TIMEOUT": "Timed out waiting for the verification lock.",
+    "HEAD_DRIFT": "Task head does not match the commit the receipt attests.",
+    "WORKDIR_MISSING": "Preset workdir does not exist in the integration worktree.",
+    "OUT_UNWRITABLE": "The output path could not be written.",
+    "TMP_ROOT_INVALID": "The integration worktree root could not be created.",
+    "MERGE_FAILED": "Merging the card branches failed without conflict paths.",
+    "EVIDENCE_LEGACY": "v1 receipt requires the documented --allow-v1-receipt flag.",
+    "EVIDENCE_NONZERO_EXIT": "Receipt attests a failing preset exit code.",
+    "EVIDENCE_MANIFEST_MISMATCH": "Receipt attests a different board manifest digest.",
+    "EVIDENCE_TREE_MISMATCH": "Receipt attests a different commit tree.",
+    "EVIDENCE_PRESET_UNKNOWN": "Receipt names a preset the board manifest no longer declares.",
+    "EVIDENCE_FAILING": "A signed receipt reports a failing preset; refusing to open a pull request.",
 }
 
 

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from policy import Config, Policy
-from roleguard_support import make_policy, make_role_policy
+from roleguard_support import REVIEWER_RUNNERS, make_policy, make_role_policy
 
 
 def test_approve_merge_is_operator_only(host):
@@ -76,6 +76,159 @@ def test_reviewer_runner_allowlist(host):
     assert pol.evaluate("terminal", {"command": "hermes-gate verify hygiene-unit"}, "reviewer").allowed
     assert pol.evaluate("terminal", {"command": "hermes-gate reclaim --apply"}, "reviewer").code == "RUNNER_DENIED"
     assert pol.evaluate("terminal", {"command": "git commit -m x"}, "reviewer").code == "RUNNER_DENIED"
+
+
+def test_reviewer_default_allowlist_allows_hermes_gate_review_commands(host):
+    pol = make_policy(host)
+    for binary in ("hermes gate", "hermes-gate"):
+        for sub in ("verify", "collect", "review-run"):
+            command = f"{binary} {sub} t1"
+            assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
+        assert pol.evaluate("terminal", {"command": f"{binary} keygen"}, "reviewer").code == "RUNNER_DENIED"
+        assert pol.evaluate("terminal", {"command": f"{binary} approve-merge t1"}, "reviewer").code == (
+            "OPERATOR_ACTION"
+        )
+
+
+def test_reviewer_shell_pipelines_with_redirects_are_allowed(host):
+    pol = make_policy(host)
+    for command in ("git status 2>&1", "ls 2>&1 | head"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").allowed, command
+
+
+def test_reviewer_cannot_write_with_redirect_ampersand_file(host):
+    """`>& file` writes a file; the read-only reviewer may not run it."""
+    root, ws, _ = host
+    pol = make_policy(host)
+    for command in (
+        f"echo x >& {root / 'role-guard.yaml'}",
+        "echo x >&src/app.py",
+        "git diff >& src/app.py",
+    ):
+        decision = pol.evaluate("terminal", {"command": command, "workdir": str(ws)}, "reviewer")
+        assert decision.blocked, command
+
+
+def test_operator_redirect_ampersand_to_control_file_is_control_write(host):
+    root, _, _ = host
+    pol = make_policy(host)
+    decision = pol.evaluate("terminal", {"command": f"echo x >& {root / 'role-guard.yaml'}"}, "default")
+    assert decision.code == "CONTROL_WRITE"
+
+
+def test_escaped_redirect_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("echo \\>& git push", "echo \\<& git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_redirect_does_not_hide_reviewer_commands(host):
+    pol = make_policy(host)
+    for command in ("echo \\>& rm -rf src", "echo \\>& make deploy"):
+        assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked, command
+
+
+def test_backslash_newline_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("true && \\\ngit push", "true && \\\n  git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_backslash_newline_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    for command in (
+        "true && \\\nexport HERMES_KANBAN_DB=x",
+        "true && \\\n  ROLE_GUARD_DISABLE=1 git status",
+    ):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE", command
+
+
+def test_redirect_after_fd_duplication_is_a_control_write(host):
+    root, _, _ = host
+    pol = make_policy(host)
+    target = root / "role-guard.yaml"
+    for command in (f"echo x 2>&1>{target}", f"echo x >&2>{target}", f"echo x 2>&->{target}"):
+        for profile in ("builder", "default"):
+            assert pol.evaluate("terminal", {"command": command}, profile).code == "CONTROL_WRITE", (
+                command,
+                profile,
+            )
+
+
+def test_reviewer_cannot_write_through_metacharacter_redirect_target(host):
+    """A redirect target starting with a backtick or `(` is still a write."""
+    _, ws, _ = host
+    commands = (
+        "echo x >`echo src/app.py`",
+        "git diff > >(tee src/app.py)",
+        "echo x >&`echo src/app.py`",
+        "git diff >& >(tee src/app.py)",
+    )
+    reviewer_roles = (
+        {"reviewer": {"profiles": ["reviewer"], "mode": "readonly"}},
+        {"reviewer": {"profiles": ["reviewer"], "mode": "readonly", "allowed_runners": REVIEWER_RUNNERS}},
+    )
+    for roles in reviewer_roles:
+        pol = make_role_policy(host, roles=roles)
+        for command in commands:
+            decision = pol.evaluate("terminal", {"command": command, "workdir": str(ws)}, "reviewer")
+            assert decision.blocked, (command, decision)
+
+
+def test_comment_with_trailing_backslash_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    command = "echo \\a # note \\\ngit push"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED"
+
+
+def test_comment_with_trailing_backslash_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = "echo \\a # note \\\nexport HERMES_KANBAN_DB=x"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
+
+
+def test_escaped_hash_does_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in ("echo \\ #; git push", "echo \\;#; git push", "echo a\\\n#; git push"):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_hash_does_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = "echo \\ #; export HERMES_KANBAN_DB=x"
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
+
+
+def test_escaped_hash_does_not_hide_reviewer_command(host):
+    pol = make_policy(host)
+    command = "echo \\ #; rm -rf src"
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked
+
+
+def test_escaped_quotes_in_string_do_not_hide_a_push(host):
+    pol = make_policy(host)
+    for command in (
+        'git commit -m "fix \\"foo\\"" && git push',
+        'git commit -m "fix \\"foo\\" bar" && git push',
+        'echo "a\\\\" ; git push',
+        "echo 'a\\' ; git push",
+        "echo $'a\\'b\\'c' ; git push",
+        "echo $$'a\\' ; git push",
+        'echo "a\\" #"; git push',
+    ):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_escaped_quotes_in_string_do_not_hide_env_override(host):
+    pol = make_policy(host)
+    command = 'echo "say \\"hi\\"" ; export HERMES_KANBAN_DB=x'
+    assert pol.evaluate("terminal", {"command": command}, "builder").code == "ENV_OVERRIDE"
+
+
+def test_escaped_quotes_in_string_do_not_hide_reviewer_command(host):
+    pol = make_policy(host)
+    command = 'echo "say \\"hi\\"" ; rm -rf src'
+    assert pol.evaluate("terminal", {"command": command}, "reviewer").blocked
 
 
 def test_gated_title(host):

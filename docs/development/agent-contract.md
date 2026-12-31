@@ -52,8 +52,9 @@ not import one another (`CONTRIBUTING.md:17-18`).
 2. **Zero personal hardcode.** No home paths, board slugs, project or profile
    names in logic. Host values live in `orchestration.json` or
    `<hermes_root>/<module>.yaml`.
-3. **Runtime is stdlib-only** (Python 3.11+). Tests may use `pytest`; nothing
-   else.
+3. **Runtime is stdlib-only except PyYAML** (Python 3.11+). `role-guard`,
+   `worktree-gate` and `batch-integrate` declare PyYAML in `plugin.yaml` for
+   shared YAML config; tests use `pytest` and PyYAML; nothing else.
 4. **Receipts are integrity, not authenticity.** No command may sign an
    arbitrary verdict. Keep the README threat model honest.
 5. **A stub is a stub.** Never describe unimplemented CLI as done.
@@ -168,7 +169,8 @@ plugin-namespaced entries with a warning. Check with
 
 ## 7. Do not
 
-- Patch `hermes-agent`, or add a runtime dependency to satisfy a design.
+- Patch `hermes-agent`, or add a runtime dependency to satisfy a design
+  (PyYAML is the only allowed third-party runtime dependency; see §2).
 - Add `.hermes.md` in this repo: Hermes gives it priority over `AGENTS.md`
   (`agent/prompt_builder.py:1680-1688`), which would fork the truth. One source
   only.

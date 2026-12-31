@@ -13,7 +13,6 @@ lazily so importing this package on Windows never raises ``ImportError``.
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -29,6 +28,7 @@ from .errors import ContractError
 TIMEOUT_EXIT_CODE = 124
 CHUNK_BYTES = 64 * 1024
 LOCK_POLL_SECONDS = 0.05
+CREATE_SUSPENDED = 0x00000004
 
 ATTESTATION_TTY_POSIX = "/dev/tty"
 ATTESTATION_TTY_WINDOWS = "CONIN$/CONOUT$"
@@ -38,6 +38,12 @@ SHELL_ENV = "HERMES_GATE_SHELL"
 _WINDOWS_LOCK_OFFSET = 1 << 16
 _WINDOWS_OWNER_SLOT = 512
 _WINDOWS_SHELL_REJECT = frozenset({"cmd", "cmd.exe", "command.com", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_WINDOWS_WSL_DIRECTORIES = frozenset({"system32", "sysnative", "windowsapps"})
+_WINDOWS_GIT_SHELLS = (
+    ("Git", "bin", "bash.exe"),
+    ("Git", "usr", "bin", "sh.exe"),
+    ("Programs", "Git", "bin", "bash.exe"),
+)
 
 _TTY_REFUSAL_DETAIL = (
     "stdin/stdout are not a terminal, so no human can attest here; run approve-merge from an "
@@ -138,6 +144,35 @@ def _load_msvcrt() -> Any:
         raise ContractError("PLATFORM_UNSUPPORTED", "Windows locks need the msvcrt module") from exc
 
     return msvcrt
+
+
+def _windows_shell_allowed(candidate: Path) -> bool:
+    name = candidate.name.lower()
+    if name in _WINDOWS_SHELL_REJECT:
+        return False
+    # security: System32/Sysnative/WindowsApps bash.exe launches WSL, not a POSIX shell for the host
+    return not (name == "bash.exe" and candidate.parent.name.lower() in _WINDOWS_WSL_DIRECTORIES)
+
+
+def _windows_bare_shell_name(configured: str) -> bool:
+    return not any(separator in configured for separator in ("/", "\\"))
+
+
+def _windows_path_candidates(name: str, path_value: str) -> list[Path]:
+    names = [name]
+    # platform: native Windows resolves bare names through PATHEXT; only .exe is a POSIX shell
+    if not name.lower().endswith(".exe"):
+        names.append(f"{name}.exe")
+    candidates: list[Path] = []
+    for raw in path_value.split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry or not Path(entry).is_absolute():
+            continue
+        for candidate_name in names:
+            candidate = Path(entry) / candidate_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                candidates.append(candidate)
+    return candidates
 
 
 class PosixPlatform:
@@ -242,19 +277,22 @@ class PosixPlatform:
         import selectors
         import signal
 
-        proc = subprocess.Popen(
-            [self.resolve_shell(), "-c", command],
-            cwd=str(cwd),
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+        shell = self.resolve_shell()
+        try:
+            proc = subprocess.Popen(
+                [shell, "-c", command],
+                cwd=str(cwd),
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise ContractError("POSIX_SHELL_MISSING", f"{shell}: {exc}") from exc
         assert proc.stdout is not None and proc.stderr is not None
         pipes = (proc.stdout, proc.stderr)
         timed_out = False
-        killed = False
         exit_code = TIMEOUT_EXIT_CODE
         with ExitStack() as stack:
             sel = stack.enter_context(selectors.DefaultSelector())
@@ -271,7 +309,6 @@ class PosixPlatform:
                     _, rc = _drain_until(sel, max_capture_bytes, grace_deadline, proc)
                     if rc is None:
                         _kill_group(proc.pid, signal.SIGKILL)
-                        killed = True
                         try:
                             proc.wait(timeout=grace_seconds)
                         except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL to the group always lands
@@ -280,11 +317,12 @@ class PosixPlatform:
                 else:
                     assert rc is not None
                     exit_code = int(rc)
-                # orphans outside the pgid (e.g. setsid) are dropped when the grace window expires
-                if not killed and sel.get_map():
-                    _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
+                # Always kill the process group once the leader is done, even when the
+                # pipes are already closed: a same-pgid background child must not survive.
+                # A child that called setsid() is outside the pgid and cannot be killed;
+                # its pipes get one bounded drain window so it cannot wedge the lock.
+                _kill_group(proc.pid, signal.SIGKILL)
                 if sel.get_map():
-                    _kill_group(proc.pid, signal.SIGKILL)
                     _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
             finally:
                 if proc.poll() is None:  # pragma: no cover - defensive reap on unexpected interrupt
@@ -431,6 +469,24 @@ class _WindowsJob:
                 pass
 
 
+def _resume_windows_process(proc: Any) -> None:
+    """Resume a process created with ``CREATE_SUSPENDED`` after Job Object assignment."""
+    if sys.platform != "win32":
+        return  # POSIX test shims are never created suspended
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(wintypes.HANDLE(int(proc._handle)))
+    except Exception as exc:  # noqa: BLE001 - resuming is required to run at all
+        raise OSError(f"NtResumeProcess failed: {exc}") from exc
+    if status != 0:
+        raise OSError(f"NtResumeProcess failed with NTSTATUS {status:#x}")
+
+
 def _create_windows_job() -> _WindowsJob:
     try:
         import ctypes
@@ -519,34 +575,36 @@ class WindowsPlatform:
 
     def resolve_shell(self, env: Mapping[str, str] | None = None) -> str:
         source = os.environ if env is None else env
+        path = source.get("PATH", "")
         configured = (source.get(SHELL_ENV) or "").strip()
         if configured:
-            candidate = Path(configured).expanduser()
-            if not candidate.is_file():
-                found = shutil.which(configured, path=source.get("PATH", ""))
-                candidate = Path(found) if found else candidate
-            if not candidate.is_file():
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
-            if candidate.name.lower() in _WINDOWS_SHELL_REJECT:
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
-            return str(candidate)
-        path = source.get("PATH", "")
-        for name in ("sh.exe", "bash.exe"):
-            found = shutil.which(name, path=path)
-            if found and Path(found).name.lower() not in _WINDOWS_SHELL_REJECT:
-                return found
+            if not _windows_bare_shell_name(configured):
+                candidate = Path(configured).expanduser()
+                if not candidate.is_absolute() or not candidate.is_file():
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
+                if not _windows_shell_allowed(candidate):
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
+                return str(candidate)
+            candidates = _windows_path_candidates(configured, path)
+            for candidate in candidates:
+                if _windows_shell_allowed(candidate):
+                    return str(candidate)
+            detail = "is not a POSIX shell" if candidates else "is not an executable file"
+            raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} {detail}")
         roots = [source.get(name) for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA")]
         for root in roots:
             if not root:
                 continue
-            base = Path(root)
-            for relative in (
-                ("Git", "bin", "bash.exe"),
-                ("Git", "usr", "bin", "sh.exe"),
-                ("Programs", "Git", "bin", "bash.exe"),
-            ):
+            base = Path(str(root).strip().strip('"'))
+            if not base.is_absolute():
+                continue
+            for relative in _WINDOWS_GIT_SHELLS:
                 candidate = base.joinpath(*relative)
-                if candidate.is_file():
+                if candidate.is_file() and _windows_shell_allowed(candidate):
+                    return str(candidate)
+        for name in ("sh.exe", "bash.exe"):
+            for candidate in _windows_path_candidates(name, path):
+                if _windows_shell_allowed(candidate):
                     return str(candidate)
         raise ContractError(
             "POSIX_SHELL_MISSING",
@@ -651,17 +709,35 @@ class WindowsPlatform:
         proc: subprocess.Popen[bytes] | None = None
         pipes: list[Any] = []
         threads: list[threading.Thread] = []
+        suspended = False
         try:
             try:
-                proc = subprocess.Popen(
-                    [shell, "-c", command],
-                    cwd=str(cwd),
-                    env=dict(env),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                )
+                try:
+                    proc = subprocess.Popen(
+                        [shell, "-c", command],
+                        cwd=str(cwd),
+                        env=dict(env),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                        creationflags=CREATE_SUSPENDED,
+                    )
+                    suspended = True
+                except ValueError:
+                    # POSIX-only tests exercise this backend with a real Popen, which
+                    # rejects creationflags; real Windows always accepts the flag.
+                    if sys.platform == "win32":
+                        raise
+                    proc = subprocess.Popen(
+                        [shell, "-c", command],
+                        cwd=str(cwd),
+                        env=dict(env),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
             except OSError as exc:
                 job.close()
                 raise ContractError("POSIX_SHELL_MISSING", f"{shell}: {exc}") from exc
@@ -672,6 +748,17 @@ class WindowsPlatform:
                 proc.wait()
                 job.close()
                 raise ContractError("PLATFORM_UNSUPPORTED", f"cannot place preset in a Job Object: {exc}") from exc
+            if suspended:
+                try:
+                    _resume_windows_process(proc)
+                except OSError as exc:
+                    proc.kill()
+                    proc.wait()
+                    job.close()
+                    raise ContractError(
+                        "PLATFORM_UNSUPPORTED",
+                        f"cannot resume preset after Job Object assignment: {exc}",
+                    ) from exc
             assert proc.stdout is not None and proc.stderr is not None
             pipes = [proc.stdout, proc.stderr]
             with ExitStack() as stack:
