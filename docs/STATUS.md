@@ -129,15 +129,27 @@ root `tests/test_platform_contract.py` shared contract covers the seams.
 `AGENTS.md`), two bundled skills registered with `ctx.register_skill()`, and a
 bounded (≤4000 char) verification-contract system-prompt section.
 
-`host_setup.py` backs the guided host setup in `hermes flow init` (GH #24):
-preview by default, `--apply` writes without overwriting, `--check` exits 1
-until every host profile is mapped and `role-guard.yaml` is readable. Mappings
-come only from `--map <role>=<profile>` / `--operator <profile>`; every profile
-`list_profiles()` finds (always including the root `default` profile) must be
-named. It writes `<hermes_root>/role-guard.yaml`,
+`host_setup.py` backs the guided host setup in `hermes flow init` (GH #24,
+GH #53): preview by default, `--apply` writes without overwriting, `--check`
+exits 1 until every host profile is mapped and `role-guard.yaml` is readable.
+Mappings come only from `--map <role>=<profile>` / `--operator <profile>`.
+`list_profiles()` follows the host's profile rules — a valid profile-id
+directory under `profiles/` with an identity marker (`config.yaml`, `.env`,
+`SOUL.md`, `profile.yaml`, `auth.json`, or `state.db`) and no tombstone in
+`profiles/.deleted/` — so empty ghost directories no longer affect `--check`;
+the root `default` profile is always included. It writes
+`<hermes_root>/role-guard.yaml`,
 `<hermes_root>/.agents/<role>/SOUL.md` and `role-guard.fragment.yaml`, and a
-missing project `AGENTS.md`; it never enables plugins or runs `gate keygen` —
-it prints those commands. Supported platforms are `darwin` and `linux`.
+missing project `AGENTS.md`; it never writes profile `SOUL.md`/`config.yaml`,
+enables plugins, or runs `gate keygen` — it prints a per-mapping placement step
+for `<HERMES_HOME>/SOUL.md` (copy when absent, merge when a seeded or existing
+file lacks the contract, nothing to do when it already contains it) and the
+install/keygen/enable commands, and `--check` adds a non-blocking `profile
+SOUL.md` item that is ready once each mapped profile contains its role
+contract. Supported
+platforms are `darwin` and `linux`; `win32` stays refused until `role-guard`'s
+Windows path fixes (GH #31, GH #34 in `t_18ae6095`) and `TEMP`/`TMP` scratch
+roots land — documented in `kanban-ops/README.md`.
 
 ## Deliberately not shipped
 

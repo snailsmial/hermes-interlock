@@ -23,6 +23,14 @@ kanban roles, or when `hermes flow init --check` reports a host is not ready.
   `hermes plugins enable`.
 - Never guess a role mapping from a profile name. Use only the profile names
   the operator supplies.
+- Relay the printed `profile contract placement` lines and every not-ready
+  reason verbatim, including the non-blocking `profile SOUL.md` item. The host
+  loads `<HERMES_HOME>/SOUL.md`, not `.agents/<role>/SOUL.md`; Hermes seeds a
+  default `SOUL.md` in every profile, so follow the printed step for each
+  destination: copy when absent, merge the contract text into an existing file
+  while keeping its content (never overwrite a profile `SOUL.md`), and nothing
+  to do when it already contains the contract. Relay a missing-source line as a
+  reason to re-run with that role in `--roles`.
 - Relay every unmapped profile and every not-ready reason verbatim; do not
   proceed to instructions that enable anything while a host profile is
   unmapped.
@@ -58,12 +66,16 @@ kanban roles, or when `hermes flow init --check` reports a host is not ready.
    ```
 
    Preview is the default: it writes nothing and prints the files that would be
-   created, plus the diff when `role-guard.yaml` already exists. It also names
-   every unmapped host profile before the next-step commands.
+   created, the `profile contract placement` step for each mapped profile
+   (copy, merge into an existing file, or nothing to do), plus the diff when
+   `role-guard.yaml` already exists. It also names every unmapped host profile
+   before the next-step commands.
 
 3. Hand the preview to the operator. The operator runs the apply and the
-   printed install, keygen, and enable commands themselves, in the printed
-   order, after checking that no unmapped profile was reported.
+   printed install, keygen, enable, and profile contract placement steps
+   themselves, in the printed order, after checking that no unmapped profile
+   was reported. Remind them to keep an existing profile `SOUL.md` and merge
+   the contract text into it rather than overwriting it.
 
 4. After the operator confirms, run the read-only check and report each item:
 

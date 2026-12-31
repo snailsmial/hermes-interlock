@@ -58,23 +58,83 @@ enable commands (with enabling `role-guard` last).
    the installed `hermes --version` against the manifest's `requires_hermes`,
    `git`, optional `gh`, and whether `role-guard.yaml` already exists. A
    blocking failure stops before any preview or write and exits 2.
-2. **Explicit mapping:** lists the host's profiles — including the root
-   `default` profile the host uses when no profile directory is active — and
-   requires repeatable `--map <role>=<profile>` and `--operator <profile>`
-   flags. It never guesses a role from a profile name and never adds a profile
+2. **Explicit mapping:** lists the profiles the host itself considers live —
+   including the root `default` profile the host uses when no profile directory
+   is active — and requires repeatable `--map <role>=<profile>` and
+   `--operator <profile>` flags. A directory under `profiles/` counts only when
+   its name matches the host profile-id grammar, it carries an identity marker
+   (`config.yaml`, `.env`, `SOUL.md`, `profile.yaml`, `auth.json`, or
+   `state.db`, as a file or symlink), and it is not tombstoned under
+   `profiles/.deleted/<name>`; empty or leftover ghost directories are ignored.
+   It never guesses a role from a profile name and never adds a profile
    (including `default`) to `operator_profiles` on its own; unmatched host
    profiles are reported as `unmapped profile(s): …` before the enable command,
    and `--check` fails while any remain.
 3. **Preview by default:** prints the exact paths and contents that would be
-   written (plus the existing-versus-proposed diff when `role-guard.yaml`
-   already exists). Nothing is written without `--apply`.
+   written, the role-contract placement step for every mapped profile (see
+   below), and the existing-versus-proposed diff when `role-guard.yaml` already
+   exists. Nothing is written without `--apply`.
 4. **One new file:** `<hermes_root>/role-guard.yaml` is one complete config,
-   with `.agents/<role>/SOUL.md` and `role-guard.fragment.yaml` files plus the
-   project `AGENTS.md` emitted alongside. Every file is created exclusively, so
-   a second `--apply` changes nothing and operator edits survive.
+   with `.agents/<role>/SOUL.md` and `role-guard.fragment.yaml` templates plus
+   the project `AGENTS.md` emitted alongside. Every file is created
+   exclusively, so a second `--apply` changes nothing and operator edits
+   survive.
 5. **Readiness check:** `--check` reports ready / not ready with a reason per
-   item (platform, hermes, git, gh, role-guard.yaml, profiles) and exits 1
-   while any blocking item is not ready.
+   item (platform, hermes, git, gh, role-guard.yaml, profiles, and a
+   non-blocking `profile SOUL.md` item) and exits 1 while any blocking item is
+   not ready. A missing or not-yet-merged profile `SOUL.md` is reported but does
+   not make the host not ready, because the operator may need to merge it by
+   hand.
+
+### Contract placement (`SOUL.md`)
+
+Hermes loads `<HERMES_HOME>/SOUL.md`, not `.agents/<role>/SOUL.md`. For a named
+profile that is `<hermes_root>/profiles/<profile>/SOUL.md`; for the root
+`default` profile it is `<hermes_root>/SOUL.md`. Hermes seeds a default
+`SOUL.md` for every profile (`hermes profile create` and `ensure_hermes_home`),
+so on a real host the destination usually already exists. `hermes flow init`
+therefore prints a step that depends on the destination:
+
+```text
+profile contract placement (the host loads <HERMES_HOME>/SOUL.md, not .agents/<role>/SOUL.md; follow each printed step and never overwrite an existing profile SOUL.md):
+  builder -> <profile>: copy <hermes_root>/.agents/builder/SOUL.md to <hermes_root>/profiles/<profile>/SOUL.md
+  reviewer -> <profile>: <destination> exists without the reviewer contract; merge <source> into it (keep the existing content; append the contract text, never overwrite)
+  scout -> <profile>: <destination> already contains the scout contract; nothing to do
+```
+
+- **Absent:** copy the source contract to the destination.
+- **Exists without the contract** (for example a seeded default persona): merge
+  the source contract into the existing file, keeping its content; append the
+  contract text rather than overwriting the file.
+- **Already contains the contract:** nothing to do.
+- **Missing source:** when a mapped role is not scaffolded by `--roles` and no
+  `.agents/<role>/SOUL.md` exists, the line flags the missing source instead of
+  telling the operator to copy a file that does not exist.
+
+The contract files under `.agents/<role>/SOUL.md` are templates. `hermes flow
+init` never creates or overwrites a profile `SOUL.md`: the operator follows the
+printed step, and `--check` reports `profile SOUL.md` as ready when every mapped
+profile contains the full role contract text (so a merged file that keeps the
+seeded persona is ready), or non-blocking not ready with the copy/merge step
+when it is missing or has not been merged yet. The check compares against the
+current `.agents/<role>/SOUL.md` source when present (falling back to the
+bundled template only when no source exists), so an edited source contract is
+what the check expects.
+
+### Windows
+
+`hermes flow init` refuses `win32` on purpose. If the platform preflight is
+bypassed, `--apply` writes its files on Windows, but the host is not safe yet:
+
+- `role-guard` Windows path handling is still open: GH #31 (Git Bash `/c/...`,
+  `~`, `$VAR`, and junction path rules) and GH #34 (`git.exe` and wrapper
+  bypasses) are tracked in `t_18ae6095`.
+- The scout role's `scratch_roots` are POSIX paths and `role-guard` reads only
+  `TMPDIR`; writes to `%TEMP%` give `SCRATCH_ONLY` until `TEMP` and `TMP` are
+  added to the Windows scratch roots.
+
+The platform check stays blocking and the bundled `setup-host` skill stays
+Linux/macOS until those role-guard fixes land.
 
 `hermes flow init` writes exactly these files and nothing else:
 
@@ -116,9 +176,11 @@ through a dangling symlink), so:
   before the first write, so a bad command leaves the target directories
   untouched — nothing is created on the way to failing.
 
-It also never writes a profile `config.yaml`, a `plugins/` directory, or a
-`.hermes.md`. The flow emits the contract a host policy describes; it does not
-enable the policy or run any command.
+It also never writes a profile `SOUL.md` or `config.yaml`, a `plugins/`
+directory, or a `.hermes.md`. The flow emits the contract a host policy
+describes and the printed placement step (copy, merge, or already present) for
+each mapped profile; it does not enable the policy, install a persona, or run
+any command.
 
 ### Why the contract template is not named `AGENTS.md`
 
