@@ -299,9 +299,7 @@ def overlay_blob_bytes(board: BoardManifest) -> bytes | None:
     except UnicodeDecodeError as exc:
         raise ContractError("REF_UNRESOLVED", f"{board.repo_root}: base_ref resolution is not UTF-8") from exc
     if not commit:
-        raise ContractError(
-            "REF_UNRESOLVED", f"{board.repo_root}: base_ref {board.base_ref!r} did not resolve"
-        )
+        raise ContractError("REF_UNRESOLVED", f"{board.repo_root}: base_ref {board.base_ref!r} did not resolve")
     relative = OVERLAY_RELATIVE.format(slug=board.slug)
     code, listing, stderr = gitcmd.try_run_bytes(
         board.repo_root, "ls-tree", "--full-tree", "--name-only", commit, "--", relative
@@ -311,9 +309,7 @@ def overlay_blob_bytes(board: BoardManifest) -> bytes | None:
         raise ContractError("MANIFEST_INVALID", f"overlay {board.base_ref}:{relative}: {detail}")
     if not listing.strip():
         return None
-    code, blob, stderr = gitcmd.try_run_bytes(
-        board.repo_root, "cat-file", "blob", f"{commit}:{relative}"
-    )
+    code, blob, stderr = gitcmd.try_run_bytes(board.repo_root, "cat-file", "blob", f"{commit}:{relative}")
     if code != 0:
         detail = stderr or f"exit {code}"
         raise ContractError("MANIFEST_INVALID", f"overlay {board.base_ref}:{relative}: {detail}")

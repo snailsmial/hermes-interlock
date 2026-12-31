@@ -4,9 +4,9 @@ current_phase: 5
 current_phase_name: release
 status: planning
 stopped_at: M1–M4 landed on dev (01eb5fc); M5 release pending tags and catalog entries
-last_updated: "2026-12-30T11:40:03Z"
-last_activity: 2026-12-30
-last_activity_desc: "GH #25/#58 docs truth, GH #56 CI coverage and GH #57 release blockers applied on top of dev 01eb5fc"
+last_updated: "2026-12-31T00:00:00Z"
+last_activity: 2026-12-31
+last_activity_desc: "Nine approved slices (GH #29–#58) reconciled into one branch on top of dev 01eb5fc; cross-module reconciliations applied"
 state_head: 01eb5fc242eb41d76585e86b4f99f759c0932a3c
 progress:
   total_phases: 5
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-12)
 Phase: 5 of 5 (release)
 Plan: M5 release, not started
 Status: Pending — release tags and catalog entries
-Last activity: 2026-12-30 - GH #25/#58 docs aligned with dev `01eb5fc`; GH #56 CI coverage and GH #57 release blockers addressed in the worktree
+Last activity: 2026-12-31 - nine approved slices (GH #29–#58) reconciled into one branch on top of dev `01eb5fc`; module counts refreshed in `docs/STATUS.md`
 
 Progress: [████████░░] 80%
 

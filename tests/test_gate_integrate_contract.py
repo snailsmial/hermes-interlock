@@ -154,9 +154,7 @@ def test_one_board_and_preset_through_gate_verify_and_integrate(tmp_path: Path) 
 
 
 OVERLAY_BLOB = (
-    b'{\r\n  "presets": {\r\n'
-    b'    "overlay-verify": {"command": "true", "timeout_seconds": 30}\r\n'
-    b"  }\r\n}\r\n"
+    b'{\r\n  "presets": {\r\n    "overlay-verify": {"command": "true", "timeout_seconds": 30}\r\n  }\r\n}\r\n'
 )
 
 
