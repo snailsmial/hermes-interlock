@@ -33,8 +33,10 @@ from pathlib import Path
 from typing import Any
 
 try:  # package import when loaded as a plugin
+    from . import nested_shell
     from . import shell_parser as sh
 except ImportError:  # pragma: no cover - plain-module import (tests)
+    import nested_shell
     import shell_parser as sh
 
 TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -1157,7 +1159,7 @@ class Policy:
         rest = match.group(2)
         return f"{drive}:/{rest}" if rest is not None else f"{drive}:/"
 
-    def _canonical_path(self, value: str, base: str | None = None) -> str:
+    def _canonical_path(self, value: str, base: str | None = None, *, resolve: bool = True, expand: bool = True) -> str:
         """One canonicaliser for reads and writes: ~/$VAR/MSYS, joins, then links."""
         text = str(value).strip()
         if not text:
@@ -1172,7 +1174,8 @@ class Policy:
                     text = drive_match.group(1)
             if not text:
                 return ""
-        text = self._expand_shell_env(text)
+        if expand:
+            text = self._expand_shell_env(text)
         text = self._expand_user(text)
         if _PATH is ntpath:
             text = self._windows_drive_prefix(text)
@@ -1182,7 +1185,7 @@ class Policy:
                     anchor = _PATH.join(os.getcwd(), anchor)
                 text = _PATH.join(anchor, text)
             canonical = _norm(text)
-            if os.name == "nt":
+            if os.name == "nt" and resolve:
                 canonical = _norm(os.path.realpath(canonical))
             return canonical
         text = text.replace("\\", "/")
@@ -1191,7 +1194,49 @@ class Policy:
             if not _PATH.isabs(anchor):
                 anchor = _PATH.join(os.getcwd().replace("\\", "/"), anchor)
             text = _PATH.join(anchor, text)
-        return _norm(_PATH.realpath(text))
+        return _norm(_PATH.realpath(text) if resolve else text)
+
+    def _path_variants(self, value: str, base: str, *, expand: bool) -> list[str]:
+        """Canonical readings of one path argument; literal ``$VAR`` text counts when the host keeps it."""
+        variants = [self._canonical_path(value, base=base)]
+        if not expand and "$" in value:
+            literal = self._canonical_path(value, base=base, expand=False)
+            if literal and literal not in variants:
+                variants.append(literal)
+        return [path for path in variants if path]
+
+    def _link_spelling(self, value: str, base: str, *, expand: bool = True) -> str:
+        """The path as named, links unresolved, moved under the canonical Hermes root."""
+        path = self._canonical_path(value, base=base, resolve=False, expand=expand)
+        for root in (str(self.root), self.env.get("HERMES_HOME", "")):
+            if not root:
+                continue
+            named_root = self._canonical_path(root, resolve=False)
+            if _under(path, named_root):
+                relative = _PATH.relpath(path, named_root)
+                return _norm(_PATH.join(self._canonical_path(root), relative))
+        parent, name = _PATH.split(path)
+        return _norm(_PATH.join(self._canonical_path(parent), name)) if parent and name else path
+
+    def _contract_link_target(self, path: str) -> str:
+        """The contract link whose target is this path, so the target is protected as well."""
+        for candidate in self._contract_files():
+            if os.path.islink(candidate) and self._canonical_path(candidate) == path:
+                if self._match(self._always, _norm(candidate)):
+                    return candidate
+        return ""
+
+    def _contract_files(self) -> list[str]:
+        files: list[str] = []
+        for base in self._probe_roots():
+            files.extend(_PATH.join(base, suffix) for suffix in _ABSOLUTE_PROBE_SUFFIXES)
+            boards = _PATH.join(base, "kanban", "boards")
+            try:
+                with os.scandir(boards) as entries:
+                    files.extend(_PATH.join(boards, entry.name, "orchestration.json") for entry in entries)
+            except OSError:
+                continue
+        return files
 
     def _canonical_key_path(self, path: str) -> str | None:
         text = str(path).strip()
@@ -1322,6 +1367,8 @@ class Policy:
         roots = list(self.config.scratch_roots)
         for extra in (
             self.env.get("TMPDIR"),
+            # platform: Windows names its temp directory TEMP/TMP and never sets TMPDIR
+            *((self.env.get("TEMP"), self.env.get("TMP")) if _PATH is ntpath else ()),
             str(self.root / "cache"),
             self.env.get("HERMES_KANBAN_WORKSPACE"),
         ):
@@ -1480,7 +1527,9 @@ class Policy:
                     raw_paths.extend(_patch_paths(body))
             for raw in raw_paths:
                 for base in bases:
-                    add(self._canonical_path(raw, base=base))
+                    # upstream: the host's file tools expand ~ but keep $VAR literal
+                    for path in self._path_variants(raw, base, expand=False):
+                        add(path)
             return entries
         if tool_name == "terminal" or kind == "shell":
             command = _command_arg(args)
@@ -1501,6 +1550,31 @@ class Policy:
             for target in sh.recursive_delete_targets(command, windows=windows):
                 for base in bases:
                     add(self._canonical_path(target, base=base), recursive=True)
+        return entries
+
+    def _link_entries(self, tool_name: str, args: Mapping[str, Any]) -> list[tuple[str, bool]]:
+        """Write targets as named, for links the canonical path has already followed."""
+        kind, _suffix = tool_kind(tool_name)
+        raw: list[tuple[str, bool]] = []
+        shell = tool_name == "terminal" or kind == "shell"
+        if tool_name in WRITE_TOOLS or kind in {"write", "mcp"}:
+            raw.extend((path, False) for path in _path_args(args))
+            for key in ("patch", "input"):
+                body = args.get(key)
+                if isinstance(body, str):
+                    raw.extend((path, False) for path in _patch_paths(body))
+        elif shell:
+            command = _command_arg(args)
+            windows = _PATH is ntpath
+            raw.extend((path, False) for path in sh.write_targets(command, windows=windows))
+            raw.extend((path, True) for path in sh.recursive_delete_targets(command, windows=windows))
+        entries: list[tuple[str, bool]] = []
+        for base in self._directory_bases(tool_name, args):
+            for path, recursive in raw:
+                for expand in (True,) if shell else (True, False):
+                    entry = (self._link_spelling(path, base, expand=expand), recursive)
+                    if entry not in entries:
+                        entries.append(entry)
         return entries
 
     def _write_paths(self, tool_name: str, args: Mapping[str, Any]) -> list[str]:
@@ -1569,27 +1643,50 @@ class Policy:
             if hit:
                 return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
 
+        for path, recursive in self._link_entries(tool_name, args):
+            hit = self._control_hit(path, self._always, recursive)
+            if hit:
+                return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
+            hit = self._control_hit(path, self._code, recursive)
+            if hit:
+                return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
+            if role is not None:
+                hit = self._control_hit(path, self._worker, recursive)
+                if hit:
+                    return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
+        for path, _recursive in entries:
+            link = self._contract_link_target(path)
+            if link:
+                return _deny("CONTROL_WRITE", f"{path} is the target of the protected contract link {link}.")
+
         if tool_name in READ_TOOLS or kind in ("read", "mcp"):
             bases = self._directory_bases(tool_name, args)
-            for raw in _path_args(args):
-                for base in bases:
-                    path = self._canonical_path(raw, base=base)
-                    if self._match(self._read, path):
-                        return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
-                    if kind != "mcp":
-                        continue
-                    # security: an unrecognised MCP suffix gets no write kind, so every
-                    # security: path-like argument still faces the tier-1 contract checks.
-                    hit = self._control_hit(path, self._always)
+            candidates = [
+                (raw, path)
+                for raw in _path_args(args)
+                for base in bases
+                for path in self._path_variants(raw, base, expand=False)
+            ]
+            for raw, path in candidates:
+                if self._match(self._read, path):
+                    return _deny("READ_BLOCKED", f"{raw} matches protected_read_patterns.")
+                if kind != "mcp":
+                    continue
+                # security: an unrecognised MCP suffix gets no write kind, so every
+                # security: path-like argument still faces the tier-1 contract checks.
+                link = self._contract_link_target(path)
+                if link:
+                    return _deny("CONTROL_WRITE", f"{path} is the target of the protected contract link {link}.")
+                hit = self._control_hit(path, self._always)
+                if hit:
+                    return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
+                hit = self._control_hit(path, self._code)
+                if hit:
+                    return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
+                if role is not None:
+                    hit = self._control_hit(path, self._worker)
                     if hit:
-                        return _deny("CONTROL_WRITE", f"{path} matches protected contract pattern {hit!r}.")
-                    hit = self._control_hit(path, self._code)
-                    if hit:
-                        return _deny("CONTROL_CODE", f"{path} is guard/gate code and cannot be modified.")
-                    if role is not None:
-                        hit = self._control_hit(path, self._worker)
-                        if hit:
-                            return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
+                        return _deny("CONTROL_WRITE", f"{path} matches worker-protected pattern {hit!r}.")
 
         if shell_call:
             shell_hit = self._shell_key_read(command, self._directory_bases(tool_name, args))
@@ -1614,7 +1711,7 @@ class Policy:
         return Decision()
 
     def _runner_check(self, command: str, role: Role, profile: str) -> Decision | None:
-        allowed = role.allowed_runners
+        allowed = {name.lower(): subcommands for name, subcommands in role.allowed_runners.items()}
         windows = _PATH is ntpath
         for tokens in sh.commands(command, windows=windows):
             binary = sh.normalize_binary(tokens[0])
@@ -1868,7 +1965,35 @@ class Policy:
         profile: str,
         env: Mapping[str, str] | None = None,
     ) -> Decision:
-        args = dict(args or {})
+        """Judge one call, then every script it hands to another shell, by the same rules."""
+        return self._evaluate_nested(tool_name, dict(args or {}), profile, env, 0)
+
+    def _evaluate_nested(
+        self, tool_name: str, args: dict[str, Any], profile: str, env: Mapping[str, str] | None, depth: int
+    ) -> Decision:
+        decision = self._evaluate_call(tool_name, args, profile, env)
+        if decision.blocked or not (tool_name == "terminal" or tool_kind(tool_name)[0] == "shell"):
+            return decision
+        try:
+            scripts = nested_shell.nested_scripts(_command_arg(args), windows=_PATH is ntpath)
+        except nested_shell.NestedShellError as exc:
+            return _deny("NESTED_SHELL", f"the nested shell script cannot be checked: {exc}.")
+        if scripts and depth >= nested_shell.MAX_DEPTH:
+            return _deny("NESTED_SHELL", "shells are nested too deeply to be checked.")
+        directories = {key: args[key] for key in _DIR_ARG_KEYS if key in args}
+        for script in scripts:
+            nested = self._evaluate_nested(tool_name, {**directories, "command": script}, profile, env, depth + 1)
+            if nested.blocked:
+                return nested
+        return decision
+
+    def _evaluate_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        profile: str,
+        env: Mapping[str, str] | None,
+    ) -> Decision:
         # Tier 1 cannot be switched off: a broken control pattern or an unreadable
         # shared config means the contract is unprotected, so the guard blocks.
         tier_one_errors = [error for error in self.config.config_errors if error.tier == 1]
