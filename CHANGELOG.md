@@ -31,6 +31,10 @@ release yet; entries below describe the state on `dev` at `01eb5fc`.
   the contract checks; binary names match regardless of case.
 - `worktree-gate`: `pre_verify` lets the newest receipt for the current manifest
   and tree decide, so an old pass no longer hides a newer failure.
+- `role-guard`: commands started by `xargs` or `winpty`, direct `setx`, `xcopy`
+  and `robocopy` calls, and MCP shell tools that take arguments as a list are
+  checked.
+- `worktree-gate`: reading the repository overlay in `pre_verify` has a timeout.
 - `kanban-ops`: `hermes flow init --check` rejects a malformed `allowed_runners`.
 - `batch-integrate`: `REF_UNRESOLVED` is listed in the error table.
 
