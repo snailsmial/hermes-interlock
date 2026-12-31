@@ -9,8 +9,13 @@ without a parser for this repo. Exactly five top-level keys:
   key that signed it without carrying any part of that key.
 * ``externalParameters`` - ``board``, ``task``, ``preset`` and ``checks`` (the
   preset names this receipt attests).
-* ``resolvedDependencies`` - ``commit``, ``tree`` and ``manifest`` (SHA-256 of
-  the board manifest bytes), so a receipt names exact bytes, never a branch.
+* ``resolvedDependencies`` - ``commit``, ``tree`` and ``manifest``.  ``manifest``
+  is the SHA-256 of the exact host ``orchestration.json`` bytes; when the host
+  enabled ``allow_repo_overlay`` and a repo overlay was merged, it is a
+  domain-separated SHA-256 over the length-prefixed exact host bytes and exact
+  overlay blob bytes at the board base ref.  Changing either byte stream
+  changes the digest, so a receipt attests the manifest bytes and overlay blob
+  that were loaded, never a branch.
 * ``result`` - ``exitCode``, ``timedOut``, ``started``, ``ended``, ``recordedAt``.
 
 The HMAC-SHA256 signature covers the canonical JSON of all five keys, so it is

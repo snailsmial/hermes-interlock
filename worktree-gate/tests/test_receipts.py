@@ -398,6 +398,93 @@ def test_verify_and_review_run_reject_unsafe_task_names_and_dirty_repo(tmp_path,
     assert "WORKTREE_DIRTY" in capsys.readouterr().err
 
 
+def test_review_run_blocks_when_newest_matching_receipt_failed(tmp_path, monkeypatch, capsys):
+    home, state, repo = _home(tmp_path)
+    _board(home, repo, presets=("unit",))
+    digest = cli._manifest_digest(cli.manifest_path("demo", home))
+    key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
+    older = _v2(key, preset="unit", manifest_digest=digest, exit_code=0)
+    older["result"]["recordedAt"] = 100.0
+    _publish(home / "profiles" / "alpha" / "evidence", older, key)
+    newer = _v2(key, preset="unit", manifest_digest=digest, exit_code=1)
+    newer["result"]["recordedAt"] = 200.0
+    _publish(state / "receipts", newer, key)
+    _env(monkeypatch, home, state)
+
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--require", "unit", "--json"]) == 1
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "blocked"
+    assert report["presets"] == [{"preset": "unit", "status": "failing", "receipt": None}]
+
+
+def test_review_run_invalidates_receipt_when_overlay_blob_changes(tmp_path, monkeypatch, capsys):
+    home, state, repo = _home(tmp_path)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    overlay = repo / ".hermes" / "presets" / "demo.json"
+    overlay.parent.mkdir(parents=True)
+
+    def commit(message: str) -> str:
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=gate",
+                "-c",
+                "user.email=gate@example.invalid",
+                "commit",
+                "-qm",
+                message,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    overlay.write_text(json.dumps({"presets": {"lint": {"command": "true"}}}), encoding="utf-8")
+    old_head = commit("base overlay")
+    _board(home, repo, presets=("unit",))
+    (home / "worktree-gate.yaml").write_text("allow_repo_overlay: true\n", encoding="utf-8")
+    evidence.validate_key(evidence.keygen(state / "receipt.key"))
+    _env(monkeypatch, home, state)
+
+    assert cli.main(["verify", "lint", "--board", "demo", "--task", "t1", "--profile", "builder"]) == 0
+    receipt_path = Path(json.loads(capsys.readouterr().out)["receipt"])
+    stored, _signature = evidence.read_receipt(receipt_path)
+    assert evidence.describe(stored)["preset"] == "lint"
+
+    overlay.write_text(json.dumps({"presets": {"lint": {"command": "false"}}}), encoding="utf-8")
+    new_head = commit("change overlay preset")
+    assert new_head != old_head
+
+    assert (
+        cli.main(
+            [
+                "review-run",
+                "--board",
+                "demo",
+                "--task",
+                "t1",
+                "--head",
+                old_head,
+                "--require",
+                "lint",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "blocked"
+    assert report["presets"] == [{"preset": "lint", "status": "missing", "receipt": None}]
+
+
 def test_review_run_checks_manifest_timed_out_failing_corrupt_require_and_newest(tmp_path, monkeypatch, capsys):
     home, state, repo = _home(tmp_path)
     _board(home, repo, presets=("lint", "unit"))

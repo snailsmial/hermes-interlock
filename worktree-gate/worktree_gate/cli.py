@@ -63,7 +63,6 @@ import os
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -73,7 +72,7 @@ from typing import Any
 
 from . import _platform, config, evidence, harvest, manifest, verify, worktrees
 from .errors import ContractError
-from .git_output import decode_output
+from .git_output import decode_output, run_git
 
 BOARDS_SUBDIR = ("kanban", "boards")
 
@@ -586,13 +585,12 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def _git_field(repo_root: Path, rev: str) -> str:
-    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", rev], capture_output=True, check=False)
+    proc = run_git(["-C", str(repo_root), "rev-parse", rev])
     return decode_output(proc, code="WORKTREE_INTERRUPTED").stdout.strip() if proc.returncode == 0 else ""
 
 
 def _git_dirty(repo_root: Path) -> bool:
-    proc = subprocess.run(["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, check=False)
-    return proc.returncode != 0 or bool(decode_output(proc, code="WORKTREE_INTERRUPTED").stdout.strip())
+    return worktrees.repo_is_dirty(repo_root)
 
 
 def _resolve_task(arg_task: str | None) -> str:
@@ -722,7 +720,7 @@ def cmd_review_run(args: argparse.Namespace) -> int:
     commit = (args.head or "").strip() or _git_field(repo_root, "HEAD")
     if not commit:
         raise ContractError("WORKTREE_MISSING", f"cannot resolve HEAD in {repo_root}")
-    expected_manifest = _manifest_digest(manifest_path(board, root))
+    expected_manifest = loaded.digest
     expected_tree = _git_field(repo_root, f"{commit}^{{tree}}")
     required = tuple(dict.fromkeys(args.require)) if args.require else tuple(sorted(loaded.presets))
     unknown = [name for name in required if name not in loaded.presets]
@@ -751,10 +749,9 @@ def cmd_review_run(args: argparse.Namespace) -> int:
                 )
             )
         ]
-        passing = [item for item in candidates if item["exit_code"] == 0 and not item.get("timed_out")]
-        if passing:
-            chosen = min(passing, key=_receipt_priority)
-            findings.append({"preset": preset, "status": "verified", "receipt": chosen["path"]})
+        newest = min(candidates, key=_receipt_priority) if candidates else None
+        if newest is not None and newest["exit_code"] == 0 and not newest.get("timed_out"):
+            findings.append({"preset": preset, "status": "verified", "receipt": newest["path"]})
         else:
             findings.append({"preset": preset, "status": "failing" if candidates else "missing", "receipt": None})
     blocking = [item for item in report["rejected"] if _blocks_task(item, board, task)]
@@ -767,10 +764,10 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         board=board,
         task=task,
         commit=commit,
-        tree=_git_field(repo_root, f"{commit}^{{tree}}"),
+        tree=expected_tree,
         required=required,
         ready=ready,
-        manifest_digest=_manifest_digest(manifest_path(board, root)),
+        manifest_digest=expected_manifest,
     )
     if args.json:
         print(
@@ -887,7 +884,7 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
         attested_manifest = deps.get("manifest", "") if isinstance(deps, Mapping) else ""
         if not attested_manifest:
             raise ContractError("RECEIPT_INVALID", f"{path}: receipt records no manifest digest")
-        current_manifest = _manifest_digest(manifest_path(board, root))
+        current_manifest = loaded.digest
         if attested_manifest != current_manifest:
             raise ContractError(
                 "RECEIPT_INVALID",
@@ -1023,6 +1020,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
             "WORKTREE_DRIFT",
             f"{repo_root}: HEAD or the working tree changed while {preset.name} ran; nothing signed",
         )
+    try:
+        current_manifest = load_board(board, settings, root)
+    except ContractError as exc:
+        raise ContractError(
+            "MANIFEST_DRIFT",
+            f"{manifest_path(board, root)}: manifest or overlay changed while "
+            f"{preset.name} ran; nothing signed ({exc.code})",
+        ) from exc
+    if current_manifest.digest != loaded.digest:
+        raise ContractError(
+            "MANIFEST_DRIFT",
+            f"{manifest_path(board, root)}: manifest or overlay changed while {preset.name} ran; nothing signed",
+        )
     receipt = evidence.build_receipt(
         key=key,
         board=board,
@@ -1031,7 +1041,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         checks=(preset.name,),
         commit=commit,
         tree=tree,
-        manifest_digest=_manifest_digest(manifest_path(board, root)),
+        manifest_digest=loaded.digest,
         exit_code=result.exit_code,
         timed_out=result.timed_out,
         started=result.started,

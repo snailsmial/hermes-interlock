@@ -284,6 +284,25 @@ def test_a_new_untracked_file_is_an_uncommitted_edit(workspace):
     assert shadow_lines(workspace)[-1]["code"] == "worktree-uncommitted"
 
 
+@pytest.mark.parametrize("hidden", ["config", "skip-worktree", "assume-unchanged"])
+def test_hidden_worktree_changes_are_uncommitted(workspace, hidden):
+    publish(workspace, preset="lint")
+    publish(workspace, preset="unit")
+    repo = workspace["repo"]
+    if hidden == "config":
+        git(repo, "config", "status.showUntrackedFiles", "no")
+        (repo / "new.py").write_text("y = 1\n", encoding="utf-8")
+        changed = ["new.py"]
+    else:
+        git(repo, "update-index", f"--{hidden}", "mod.py")
+        (repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+        changed = ["mod.py"]
+    hook = enforce({"enforce": True})
+
+    assert hook(**payload(changed_paths=changed)) is not None
+    assert shadow_lines(workspace)[-1]["code"] == "worktree-uncommitted"
+
+
 def test_tampering_still_blocks_over_an_uncommitted_worktree(workspace):
     publish(workspace, preset="lint", tamper=True)
     (workspace["repo"] / "mod.py").write_text("x = 2\n", encoding="utf-8")
