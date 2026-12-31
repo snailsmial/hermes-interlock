@@ -368,7 +368,7 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
     try:
         loaded = manifest.load_manifest(board_path / MANIFEST_NAME)
         if settings.allow_repo_overlay:
-            overlay = manifest.load_overlay(loaded.repo_root, loaded.base_ref, board)
+            overlay = manifest.load_overlay(loaded.repo_root, loaded.base_ref, board, timeout=GIT_TIMEOUT_SECONDS)
             if overlay is not None:
                 loaded = manifest.load_manifest(board_path / MANIFEST_NAME, overlay=overlay)
     except (OSError, subprocess.SubprocessError, ContractError) as exc:

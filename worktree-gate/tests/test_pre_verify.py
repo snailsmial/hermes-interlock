@@ -357,6 +357,21 @@ def test_a_receipt_for_another_manifest_does_not_count(workspace):
     assert shadow_lines(workspace)[-1]["missing"] == ["lint"]
 
 
+def test_the_overlay_read_is_bounded_like_the_other_git_calls(workspace, monkeypatch: pytest.MonkeyPatch):
+    (workspace["home"] / "worktree-gate.yaml").write_text("allow_repo_overlay: true\n", encoding="utf-8")
+    seen: list[Any] = []
+    real = manifest.run_git
+
+    def spy(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(manifest, "run_git", spy)
+    enforce({"enforce": True})(**payload())
+
+    assert seen and set(seen) == {preverify.GIT_TIMEOUT_SECONDS}
+
+
 def test_empty_changed_paths_never_asks(workspace):
     hook = enforce({"enforce": True})
 
