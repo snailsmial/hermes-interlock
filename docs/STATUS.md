@@ -112,11 +112,33 @@ hook), `errors.py` (`ContractError` taxonomy).
 `runner.py` merges card branches in an ephemeral `tempfile.mkdtemp` worktree and
 runs one preset there (`--keep` to inspect, `git merge --abort` and a `finally`
 cleanup so sources are untouched). `pr_metadata.py` derives a conventional title
-and a factual body, cites only self-verified v2 receipts matched on commit, and
-labels the pre-receipt fallback; `gh pr create` runs only behind `--open-pr`.
-`pr_check.py` lints the PR contract and re-checks the target branch's manifests
-(`MANIFEST_STALE`). Pure Python package with no cross-module imports; runtime
+and a factual body, cites only self-verified v2 receipts matched on commit,
+tree, manifest digest, board and declared preset (excluding the gate's
+`_review` receipt), reports signed preset failures separately with their exit
+code, and labels the pre-receipt fallback; `gh pr create` runs only behind
+`--open-pr`, requires `--head-branch`, checks both the local and remote head
+(`HEAD_DRIFT` otherwise), refuses to open a PR while a signed preset failure is
+cited, and always passes a plain branch name as `--base`. `pr_check.py` lints
+the PR contract and re-checks target manifests (`MANIFEST_STALE`): a changed
+module must raise its version above both merge base and base tip, with
+NUL-delimited, no-rename git listings for non-ASCII and moved files.
+`config.py` reads `worktree-gate.yaml` as data so `state_dir`,
+`evidence_key_file`, `extra_safe_env`, `cmd_timeout_seconds`,
+`lock_timeout_seconds` and `allow_repo_overlay` match the gate; preset
+`env_by_profile`, `cleanup_hooks`, `lock_free`, `timeout_seconds`, `skip_names`,
+`fail_fast` and `max_attempts` are parsed/validated and honoured or refused, and
+`run` shows preset output, cleanup results and the kept `temp_dir` path in JSON.
+Bad input maps to contract errors instead of tracebacks (`CONFIG_INVALID`,
+`MANIFEST_UNKNOWN_KEY`, `OVERLAY_FORBIDDEN`, `PRESET_CONFLICT`,
+`PROFILE_REQUIRED`, `LOCK_TIMEOUT`, `HEAD_DRIFT`, `WORKDIR_MISSING`,
+`OUT_UNWRITABLE`, `TMP_ROOT_INVALID`, `MERGE_FAILED`, `BODY_UNREADABLE`).
+Pure Python package with no cross-module imports; runtime
 needs `git`, `gh` for `--open-pr`, and PyYAML for the optional shared config.
+`batch-integrate/tests` collects 115 tests on this branch (the GH #45–#49
+regressions live in `test_pr_metadata.py`, `test_pr_check.py`, `test_cli.py`,
+`test_integrate_runner.py` and `test_wave2_hardening.py`; the shared
+`tests/test_gate_integrate_contract.py` drives one board and preset through both
+`worktree-gate` and `batch-integrate`).
 Native Windows support (GH #22) is isolated in `_platform.py`: Job Object
 process cleanup, ACL-based receipt-key handling, and git-bash discovery; the
 root `tests/test_platform_contract.py` shared contract covers the seams.
