@@ -102,7 +102,8 @@ Acceptance criteria:
 - [x] Remote repository, `main` protected, PR required (verified with
       `gh api repos/<owner>/<repo>/branches/main/protection`).
 - [ ] Tagged release per module, versioned in `plugin.yaml` (versions raised
-      to `role-guard` 0.4.0, `worktree-gate` 0.3.0, `batch-integrate` 0.4.0;
+      to `role-guard` 0.5.0, `worktree-gate` 0.3.1, `batch-integrate` 0.4.1,
+      `kanban-ops` 0.6.0;
       tags pending).
 - [ ] Catalog entry per module with pinned 40-hex `sha`, `capabilities` block
       matching reality, and a disclosure paragraph.

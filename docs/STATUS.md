@@ -254,9 +254,8 @@ absent, merge when a seeded or existing file lacks the contract, nothing to do
 when it already contains it) and the install/keygen/enable commands, and
 `--check` adds a non-blocking `profile SOUL.md` item that is ready once each
 mapped profile contains its role contract. Supported platforms are `darwin` and
-`linux`; `win32` stays refused until `role-guard`'s Windows path fixes (GH #31,
-GH #34) and `TEMP`/`TMP` scratch roots land — documented in
-`kanban-ops/README.md`.
+`linux` and `win32`; Windows is at the pilot stage until an install on a real
+host is recorded.
 
 ## Deliberately not shipped
 
@@ -272,12 +271,12 @@ command in this repository flips a card's state.
 | Gap | State |
 | --- | --- |
 | Verify preset for this repository | host-owned board manifests may register verification presets (host verification presets exist there), while this repository ships only code and documentation; local runs use the host's verify-preset wrapper or `make check` / `make validate` |
-| Windows hosted CI | hosted Windows runs are green at `01eb5fc` (`ci` 52677333053, `plugin-validate` 52677333049); `test-windows` also runs the repo-root `tests`, and hosted runs for this combined batch have not yet been recorded — `test-windows` must be green before GH #38–#43 close. Native Windows support is not claimed while Windows-specific issues (e.g. GH #40) remain open, and `hermes flow init` refuses Windows |
+| Windows hosted CI | hosted Windows runs are green at `01eb5fc` (`ci` 52677333053, `plugin-validate` 52677333049); `test-windows` also runs the repo-root `tests`, and hosted runs for this combined batch have not yet been recorded — `test-windows` must be green before GH #38–#43 close. Windows is at the pilot stage: `hermes flow init` accepts `win32`, but full native support is not claimed because no install on a real host has been recorded |
 | `fcntl.flock` / Windows lock seam on CI | POSIX lock path is exercised by the green `ci` run on `dev`; the Windows `msvcrt` lock path (GH #21) runs in `test-windows`; native Windows support is still not claimed while Windows-specific issues remain open |
 | Verify negative-path test in this shell | `test_verify_cli_negative_paths` fails only when `HERMES_REVIEW_EVIDENCE_KEY_FILE` is exported; clean env passes |
 | Required checks on `dev`/`main` | `lint`, `manifest-lint`, `test-windows (*)`, `validate-windows (*)` and the Python 3.12/3.14 Ubuntu jobs are not yet required repository settings; workflow job names match `main`'s current contexts (`test (macos-latest, 3.11)`, `test (macos-latest, 3.13)`) so a PR into `main` can report them |
 | Private vulnerability reporting | not enabled in repository settings yet; `SECURITY.md` documents the GitHub Security Advisory path |
-| Release: tags, catalog entries with 40-hex `sha` | none (M5); versions raised ahead of tagging (`role-guard` 0.4.0, `worktree-gate` 0.3.0, `batch-integrate` 0.4.0, `kanban-ops` 0.5.0) |
+| Release: tags, catalog entries with 40-hex `sha` | none (M5); versions raised ahead of tagging (`role-guard` 0.5.0, `worktree-gate` 0.3.1, `batch-integrate` 0.4.1, `kanban-ops` 0.6.0) |
 | Open high-severity issues | listed in [CHANGELOG.md](../CHANGELOG.md) until their fixes merge |
 
 ## How to re-verify
