@@ -21,7 +21,7 @@ used below. Quotes marked *(author-reported)* are vendor claims, not measurement
 | Zero core edits; only plugin hooks (`pre_tool_call`, `pre_verify`), `register_cli_command`, `register_skill`, `HERMES_*` env, `hermes kanban`, board SQLite read-only | CONTRIBUTING.md:8-12 | Any pattern whose only implementation is a host change or a provider request field is refused |
 | Zero personal hardcode | CONTRIBUTING.md:13-15 | Nothing below may depend on a specific board, profile, project or preset name |
 | Modules are independent | CONTRIBUTING.md:17-18 | A cross-module "orchestrator" module is refused; each pattern lands in the module that already owns the evidence |
-| `role-guard` / `worktree-gate` runtime is stdlib-only | CONTRIBUTING.md:29-30 | No SDK, no server, no Postgres, no queue broker |
+| `role-guard` / `worktree-gate` runtime is stdlib-only except PyYAML | CONTRIBUTING.md:29-35 | No SDK, no server, no Postgres, no queue broker |
 | Receipts are integrity, not authenticity | CONTRIBUTING.md:75-79; README.md:48-56 | Attestation services cannot close the same-UID gap, so they are refused rather than imitated |
 | Instruction files are not enforcement | [Claude Code memory docs](https://code.claude.com/docs/en/memory.md): "Claude treats CLAUDE.md files and auto memory as context. They aren't enforced configuration. To block an action regardless of what Claude decides, use a PreToolUse hook instead." | `AGENTS.md`, `SOUL.md` and skills may advise; every invariant lives in a hook |
 

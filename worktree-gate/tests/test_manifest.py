@@ -1,4 +1,6 @@
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -247,6 +249,43 @@ def test_skip_names_cannot_skip_itself(tmp_path):
     assert exc.value.code == "MANIFEST_INVALID"
 
 
+def test_skip_names_cycles_are_rejected(tmp_path):
+    with pytest.raises(ContractError) as two_cycle:
+        load(
+            tmp_path,
+            presets={
+                "a": {"command": "x", "skip_names": ["b"]},
+                "b": {"command": "x", "skip_names": ["a"]},
+                "c": {"command": "x"},
+            },
+        )
+    assert two_cycle.value.code == "MANIFEST_INVALID"
+    assert "a -> b -> a" in two_cycle.value.detail
+
+    with pytest.raises(ContractError) as three_cycle:
+        load(
+            tmp_path,
+            presets={
+                "a": {"command": "x", "skip_names": ["b"]},
+                "b": {"command": "x", "skip_names": ["c"]},
+                "c": {"command": "x", "skip_names": ["a"]},
+            },
+        )
+    assert three_cycle.value.code == "MANIFEST_INVALID"
+    assert "a -> b -> c -> a" in three_cycle.value.detail
+
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b", "c"]},
+            "b": {"command": "x", "skip_names": ["d"]},
+            "c": {"command": "x", "skip_names": ["d"]},
+            "d": {"command": "x"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets) == ("a",)
+
+
 def test_skip_names_may_reference_an_overlay_preset(tmp_path):
     loaded = manifest.load_manifest(
         write(tmp_path, base(presets={"unit": {"command": "x", "skip_names": ["lint"]}})),
@@ -323,6 +362,174 @@ def test_cli_load_board_reads_a_v1_manifest(tmp_path):
     assert loaded.schema_version == 2
     assert sorted(loaded.presets) == ["unit"]
     assert loaded.presets["unit"].serial is True
+
+
+def test_load_overlay_ignores_repository_selecting_git_env(tmp_path, monkeypatch):
+    def make_repo(name: str, command: str) -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+        overlay = repo / ".hermes" / "presets" / "demo.json"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text(json.dumps({"presets": {"lint": {"command": command}}}), encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=gate",
+                "-c",
+                "user.email=gate@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return repo
+
+    target = make_repo("target", "true")
+    other = make_repo("other", "false")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+
+    overlay = manifest.load_overlay(target, "main", "demo")
+    assert overlay is not None
+    assert overlay.data["presets"]["lint"]["command"] == "true"
+
+
+def test_manifest_digest_hashes_exact_host_and_overlay_bytes(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    overlay_path = repo / ".hermes" / "presets" / "demo.json"
+    overlay_path.parent.mkdir(parents=True)
+    overlay_path.write_text(json.dumps({"presets": {"lint": {"command": "true"}}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    host = tmp_path / "host.json"
+    host.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "board_slug": "demo",
+                "repo_root": str(repo),
+                "base_ref": "refs/heads/main",
+                "presets": {"unit": {"command": "true"}},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    host_only = manifest.load_manifest(host)
+    assert host_only.digest == "sha256:" + hashlib.sha256(host.read_bytes()).hexdigest()
+    overlay = manifest.load_overlay(repo, "refs/heads/main", "demo")
+    assert overlay is not None
+    merged = manifest.load_manifest(host, overlay=overlay)
+    assert merged.digest != host_only.digest
+
+    overlay_path.write_bytes(overlay_path.read_bytes() + b"\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "same json, different blob bytes",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    changed = manifest.load_overlay(repo, "refs/heads/main", "demo")
+    assert changed is not None
+    merged_again = manifest.load_manifest(host, overlay=changed)
+    assert merged_again.digest != merged.digest
+
+
+def test_load_overlay_refuses_unresolvable_ref_and_allows_absent_path(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    assert manifest.load_overlay(repo, "refs/heads/main", "demo") is None
+    with pytest.raises(ContractError) as exc:
+        manifest.load_overlay(repo, "refs/heads/missing", "demo")
+    assert exc.value.code == "REF_UNRESOLVED"
+
+
+def test_load_overlay_reads_root_overlay_when_repo_root_is_a_subdirectory(tmp_path):
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    overlay_path = repo / ".hermes" / "presets" / "demo.json"
+    overlay_path.parent.mkdir(parents=True)
+    overlay_path.write_text(json.dumps({"presets": {"lint": {"command": "true"}}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    overlay = manifest.load_overlay(sub, "refs/heads/main", "demo")
+    assert overlay is not None
+    assert overlay.data["presets"]["lint"]["command"] == "true"
+    assert manifest.load_overlay(sub, "refs/heads/main", "missing") is None
 
 
 def test_empty_overlay_requires_presets(tmp_path):
@@ -403,3 +610,68 @@ def test_whitespace_only_command_and_branch_prefix_rejected(tmp_path, patch):
     with pytest.raises(ContractError) as exc:
         manifest.load_manifest(write(tmp_path, base(**patch)))
     assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", r"sub\..\..\outside", "sub/../../outside"],
+)
+def test_windows_style_and_drive_workdir_rejected(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"unit": {"command": "x", "workdir": bad}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", r"sub\..\..\outside", "sub/../../outside"],
+)
+def test_windows_style_and_drive_worktree_dir_rejected(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, worktree_dir=bad)
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize("bad", [r"..\..\\", "C:/Windows", r"C:\Windows", r"\\server\share", "../escape"])
+def test_both_schemas_reject_windows_and_drive_escapes(bad):
+    import re
+
+    host = manifest.load_schema("orchestration")
+    overlay = manifest.load_schema("overlay")
+    assert re.fullmatch(host["$defs"]["preset"]["properties"]["workdir"]["pattern"], bad) is None
+    assert re.fullmatch(overlay["$defs"]["preset"]["properties"]["workdir"]["pattern"], bad) is None
+    assert re.fullmatch(host["properties"]["worktree_dir"]["pattern"], bad) is None
+
+
+def test_both_schemas_accept_relative_paths_with_either_separator():
+    import re
+
+    host = manifest.load_schema("orchestration")
+    overlay = manifest.load_schema("overlay")
+    for good in ("sub/dir", r"sub\dir", "."):
+        assert re.fullmatch(host["$defs"]["preset"]["properties"]["workdir"]["pattern"], good) is not None
+        assert re.fullmatch(overlay["$defs"]["preset"]["properties"]["workdir"]["pattern"], good) is not None
+        assert re.fullmatch(host["properties"]["worktree_dir"]["pattern"], good) is not None
+
+
+def test_effective_required_applies_skip_names(tmp_path):
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b"]},
+            "b": {"command": "y"},
+            "c": {"command": "z"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets) == ("a", "c")
+
+
+def test_effective_required_does_not_apply_skip_names_of_unselected_presets(tmp_path):
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["b"]},
+            "b": {"command": "y"},
+        },
+    )
+    assert manifest.effective_required(loaded.presets, ("b",)) == ("b",)

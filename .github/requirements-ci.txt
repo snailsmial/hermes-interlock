@@ -1,0 +1,5 @@
+# Pinned CI/dev tool versions (GH #56): an upstream release must not break CI
+# without a code change.
+pytest==9.0.3
+pyyaml==6.0.3
+ruff==0.17.0

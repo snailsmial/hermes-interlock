@@ -14,11 +14,15 @@ name: plugin-validate
 # environment.
 #
 # Untrusted input: none. matrix.subdir is a literal list in this file, and the
-# only interpolations into `run:` are runner-provided paths.
+# only interpolations into `run:` are runner-provided paths. The scheduled
+# `validate-latest` job resolves the newest upstream release tag through the
+# GitHub API and passes it via `env:`, never spliced into the shell line.
 on:
   push:
     branches: [main, dev]
   pull_request:
+  schedule:
+    - cron: "0 4 * * 2"
   workflow_dispatch:
 
 concurrency:
@@ -112,3 +116,48 @@ jobs:
       - name: Doctor ${{ matrix.subdir }}
         working-directory: ${{ runner.temp }}/hermes-agent
         run: uv run --no-dev hermes plugins doctor "${{ github.workspace }}/${{ matrix.subdir }}"
+
+  # Scheduled early warning: validate the manifests against the newest upstream
+  # hermes-agent release so API drift is visible before a user hits it. Not a
+  # required check.
+  validate-latest:
+    if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        subdir: [role-guard, worktree-gate, batch-integrate, kanban-ops]
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to full commit SHAs: the repo requires SHA pinning.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Resolve the latest hermes-agent release tag
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/NousResearch/hermes-agent/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
+      - name: Clone hermes-agent at the latest release
+        env:
+          LATEST_TAG: ${{ steps.latest.outputs.tag }}
+        run: git clone --depth 1 --branch "$LATEST_TAG" https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+
+      - name: Sync its locked environment
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv sync --frozen --no-dev
+
+      - name: Validate ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: >
+          uv run --no-dev hermes plugins validate --install-deps
+          "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+
+      - name: Doctor ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv run --no-dev hermes plugins doctor "$GITHUB_WORKSPACE/${{ matrix.subdir }}"

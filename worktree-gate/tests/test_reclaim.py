@@ -123,6 +123,40 @@ def test_reclaim_refuses_a_dirty_worktree(tmp_path, monkeypatch, capsys):
     assert work.is_dir()
 
 
+def test_reclaim_refuses_untracked_file_hidden_by_config(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo)
+    work = _worktree(repo)
+    _git(work, "config", "status.showUntrackedFiles", "no")
+    unsaved = work / "unsaved.py"
+    unsaved.write_text("work in progress\n", encoding="utf-8")
+    _env(monkeypatch, home, state)
+
+    assert _run(["t1", "--board", "demo", "--repo", str(repo), "--apply"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert work.is_dir()
+    assert unsaved.read_text(encoding="utf-8") == "work in progress\n"
+    assert "refs/heads/wt/t1" in _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_reclaim_refuses_edit_hidden_by_index_flags(tmp_path, monkeypatch, capsys, flag):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo)
+    work = _worktree(repo)
+    _git(work, "update-index", flag, "main.txt")
+    (work / "main.txt").write_text("edited\n", encoding="utf-8")
+    _env(monkeypatch, home, state)
+
+    assert _run(["t1", "--board", "demo", "--repo", str(repo), "--apply"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert work.is_dir()
+    assert (work / "main.txt").read_text(encoding="utf-8") == "edited\n"
+    assert "refs/heads/wt/t1" in _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+
+
 def test_reclaim_refuses_an_unregistered_directory_without_removing_anything(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)

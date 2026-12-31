@@ -31,6 +31,7 @@ def test_supported_platforms_pass_and_windows_is_refused():
     assert darwin["platform"].ready and linux["platform"].ready
     assert not windows["platform"].ready
     assert "win32" in windows["platform"].reason
+    assert "GH #31" in windows["platform"].reason and "README" in windows["platform"].reason
 
 
 def test_hermes_version_must_satisfy_requires_hermes():
@@ -74,14 +75,40 @@ def test_detect_host_treats_dangling_config_symlink_as_existing(tmp_path, monkey
     assert host.config_exists is True
 
 
-def test_list_profiles_reads_sorted_directories_and_always_includes_default(tmp_path):
+def test_list_profiles_reads_sorted_identity_directories_and_always_includes_default(tmp_path):
     root = tmp_path / "hermes"
-    (root / "profiles" / "beta").mkdir(parents=True)
-    (root / "profiles" / "alpha").mkdir()
-    (root / "profiles" / ".hidden").mkdir()
-    (root / "profiles" / "not-a-dir").write_text("x", encoding="utf-8")
+    profiles = root / "profiles"
+    (profiles / "beta").mkdir(parents=True)
+    (profiles / "beta" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (profiles / "alpha").mkdir()
+    (profiles / "alpha" / "SOUL.md").write_text("contract\n", encoding="utf-8")
+    (profiles / ".hidden").mkdir()
+    (profiles / "not-a-dir").write_text("x", encoding="utf-8")
     assert host_setup.list_profiles(root) == ("alpha", "beta", "default")
     assert host_setup.list_profiles(tmp_path / "absent") == ("default",)
+
+
+def test_list_profiles_ignores_ghost_tombstoned_and_invalidly_named_directories(tmp_path):
+    root = tmp_path / "hermes"
+    profiles = root / "profiles"
+    (profiles / "live").mkdir(parents=True)
+    (profiles / "live" / "profile.yaml").write_text("name: live\n", encoding="utf-8")
+    (profiles / "dangling").mkdir()
+    (profiles / "dangling" / ".env").symlink_to(profiles / "missing.env")
+    (profiles / "empty").mkdir()
+    (profiles / "away").mkdir()
+    (profiles / "away" / "state.db").write_text("x", encoding="utf-8")
+    (profiles / ".deleted").mkdir()
+    (profiles / ".deleted" / "away").write_text("deleted\n", encoding="utf-8")
+    (profiles / "Bad.Name").mkdir()
+    (profiles / "Bad.Name" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    assert host_setup.list_profiles(root) == ("dangling", "default", "live")
+
+
+def test_profile_soul_path_matches_host_profile_home_layout(tmp_path):
+    root = tmp_path / "hermes"
+    assert host_setup.profile_soul_path(root, "default") == root / "SOUL.md"
+    assert host_setup.profile_soul_path(root, "shop") == root / "profiles" / "shop" / "SOUL.md"
 
 
 def test_unmapped_profiles_names_default_when_not_operator_or_mapped():
@@ -230,7 +257,11 @@ def _fake_host(monkeypatch, root: Path, **overrides):
 
     monkeypatch.setattr(setup, "detect_host", detect)
     for name in overrides.get("profiles", ("shop", "ops")):
-        (root / "profiles" / name).mkdir(parents=True, exist_ok=True)
+        profile = root / "profiles" / name
+        profile.mkdir(parents=True, exist_ok=True)
+        marker = profile / "config.yaml"
+        if not marker.exists():
+            marker.write_text("{}\n", encoding="utf-8")
 
 
 def _init_args(root: Path, project: Path, *extra: str) -> list[str]:
@@ -264,8 +295,8 @@ def test_cli_preview_writes_nothing_and_shows_files_contents_and_commands(tmp_pa
     assert "main" in out
     assert "next steps" in out
     assert "hermes gate keygen" in out
-    repo = host_setup.source_repo()
-    assert f"hermes plugins install --no-enable {repo}/role-guard" in out
+    assert "hermes plugins install --no-enable snailsmial/hermes-interlock#worktree-gate" in out
+    assert "hermes plugins install --no-enable snailsmial/hermes-interlock#role-guard" in out
     assert out.strip().splitlines()[-1].strip() == "hermes plugins enable role-guard"
 
 
@@ -357,12 +388,13 @@ def test_cli_apply_without_mapping_fails_and_lists_host_profiles(tmp_path, monke
     project = tmp_path / "project"
     project.mkdir()
     _fake_host(monkeypatch, root, profiles=("shop", "alpha"))
+    before = _snapshot(root)
     code = plugin.main(_init_args(root, project, "--apply"))
     out, err = capsys.readouterr()
     assert code == 2
     assert "no role mappings" in err
     assert "shop" in err and "alpha" in err
-    assert _snapshot(root) == {}
+    assert _snapshot(root) == before
     assert not (project / "AGENTS.md").exists()
 
 
@@ -424,12 +456,13 @@ def test_cli_outdated_hermes_stops_and_writes_nothing(tmp_path, monkeypatch, cap
     project = tmp_path / "project"
     project.mkdir()
     _fake_host(monkeypatch, root, hermes_version="0.23.5")
+    before = _snapshot(root)
     code = plugin.main(_init_args(root, project, *_mapped_args(), "--apply"))
     out, err = capsys.readouterr()
     assert code == 2
     assert "0.23.5" in err and ">=0.23.6" in err
     assert "next steps" not in out
-    assert _snapshot(root) == {}
+    assert _snapshot(root) == before
 
 
 def test_cli_invalid_map_fails_before_writing(tmp_path, monkeypatch, capsys):
@@ -439,12 +472,13 @@ def test_cli_invalid_map_fails_before_writing(tmp_path, monkeypatch, capsys):
     project = tmp_path / "project"
     project.mkdir()
     _fake_host(monkeypatch, root)
+    before = _snapshot(root)
     code = plugin.main(_init_args(root, project, "--map", "janitor=shop", "--apply"))
     out, err = capsys.readouterr()
     assert code == 2
     assert "janitor" in err
     assert out == ""
-    assert _snapshot(root) == {}
+    assert _snapshot(root) == before
 
 
 def test_cli_apply_never_writes_through_a_dangling_symlink(tmp_path, monkeypatch, capsys):
@@ -510,13 +544,33 @@ def test_cli_check_names_unmapped_profiles_and_exits_nonzero(tmp_path, monkeypat
     _fake_host(monkeypatch, root)
     assert plugin.main(_init_args(root, project, *_mapped_args(), "--apply")) == 0
     capsys.readouterr()
-    (root / "profiles" / "rogue").mkdir()
+    rogue = root / "profiles" / "rogue"
+    rogue.mkdir()
+    (rogue / "config.yaml").write_text("{}\n", encoding="utf-8")
     code = plugin.main(["init", "--check", "--hermes-root", str(root)])
     out, err = capsys.readouterr()
     assert code == 1
     assert "not ready: profiles" in out
     assert "unmapped profile(s): rogue" in out
     assert "result: not ready" in out
+
+
+def test_cli_check_ignores_an_empty_profile_directory(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    assert plugin.main(_init_args(root, project, *_mapped_args(), "--apply")) == 0
+    capsys.readouterr()
+    (root / "profiles" / "ghost").mkdir()
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "ready: profiles" in out
+    assert "ghost" not in out
+    assert "result: ready" in out
 
 
 def test_cli_check_accepts_a_hand_edited_block_style_config(tmp_path, monkeypatch, capsys):
@@ -627,3 +681,339 @@ def test_cli_validates_roles_before_preflight(tmp_path, monkeypatch, capsys):
     assert "juggler" in err
     assert out == ""
     assert _snapshot(root) == {}
+
+
+def test_cli_preview_prints_role_contract_destination_for_each_mapped_profile(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root, profiles=("check", "ops"))
+    code = plugin.main(
+        [
+            "init",
+            "--hermes-root",
+            str(root),
+            "--project",
+            str(project),
+            "--roles",
+            "builder",
+            "reviewer",
+            "--map",
+            "builder=default",
+            "--map",
+            "reviewer=check",
+            "--operator",
+            "ops",
+        ]
+    )
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "profile contract placement" in out
+    assert "never overwrite an existing profile SOUL.md" in out
+    builder_source = root / ".agents" / "builder" / "SOUL.md"
+    reviewer_source = root / ".agents" / "reviewer" / "SOUL.md"
+    assert f"builder -> default: copy {builder_source} to {root / 'SOUL.md'}" in out
+    assert f"reviewer -> check: copy {reviewer_source} to {root / 'profiles' / 'check' / 'SOUL.md'}" in out
+    assert not (root / "SOUL.md").exists()
+    assert not (root / "profiles" / "check" / "SOUL.md").exists()
+    assert not (root / "profiles" / "ops" / "SOUL.md").exists()
+
+
+def test_cli_apply_never_creates_or_overwrites_profile_soul(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    existing = root / "profiles" / "shop" / "SOUL.md"
+    existing.write_text("operator persona\n", encoding="utf-8")
+    code = plugin.main(_init_args(root, project, *_mapped_args(), "--apply"))
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert existing.read_text(encoding="utf-8") == "operator persona\n"
+    assert not (root / "profiles" / "ops" / "SOUL.md").exists()
+    source = root / ".agents" / "builder" / "SOUL.md"
+    assert source.is_file()
+    assert f"copy {source} to {existing}" not in out
+    assert f"builder -> shop: {existing} exists without the builder contract" in out
+    assert f"merge {source} into it" in out
+
+
+def test_following_printed_copy_step_puts_role_contract_in_profile_soul(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+    import scaffold
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    assert plugin.main(_init_args(root, project, *_mapped_args(), "--apply")) == 0
+    out, _ = capsys.readouterr()
+    source = root / ".agents" / "builder" / "SOUL.md"
+    destination = root / "profiles" / "shop" / "SOUL.md"
+    assert f"builder -> shop: copy {source} to {destination}" in out
+    destination.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    assert destination.read_text(encoding="utf-8") == scaffold.render_soul("builder")
+
+
+def test_cli_check_profile_soul_is_nonblocking_and_reports_missing_then_matching(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    assert plugin.main(_init_args(root, project, *_mapped_args(), "--apply")) == 0
+    capsys.readouterr()
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "not ready: profile SOUL.md" in out
+    assert str(root / "profiles" / "shop" / "SOUL.md") in out
+    assert "result: ready" in out
+
+    destination = root / "profiles" / "shop" / "SOUL.md"
+    destination.write_text((root / ".agents" / "builder" / "SOUL.md").read_text(encoding="utf-8"), encoding="utf-8")
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "ready: profile SOUL.md" in out
+    assert "result: ready" in out
+
+
+def test_cli_check_existing_different_profile_soul_is_nonblocking_and_unchanged(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    destination = root / "profiles" / "shop" / "SOUL.md"
+    destination.write_text("custom persona\n", encoding="utf-8")
+    assert plugin.main(_init_args(root, project, *_mapped_args(), "--apply")) == 0
+    capsys.readouterr()
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "not ready: profile SOUL.md" in out
+    assert "differs" in out
+    assert "result: ready" in out
+    assert destination.read_text(encoding="utf-8") == "custom persona\n"
+
+
+def test_profile_soul_check_is_marked_nonblocking(tmp_path):
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / host_setup.CONFIG_FILENAME).write_text(
+        host_setup.render_config({"builder": ("shop",)}, ("default",)),
+        encoding="utf-8",
+    )
+    host = _host(
+        config_path=root / host_setup.CONFIG_FILENAME,
+        config_exists=True,
+        profiles=("default", "shop"),
+    )
+    checks = {check.name: check for check in host_setup.check_items(host)}
+    assert checks["profile SOUL.md"].blocking is False
+    assert checks["profile SOUL.md"].ready is False
+
+
+@pytest.mark.parametrize("profile", ["shop", "default"])
+def test_seeded_profile_soul_prints_merge_step_and_merged_file_is_ready(tmp_path, monkeypatch, capsys, profile):
+    import kanban_ops_plugin as plugin
+    import scaffold
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    destination = root / "SOUL.md" if profile == "default" else root / "profiles" / profile / "SOUL.md"
+    seeded = "# Default persona\nYou are Hermes.\n"
+    destination.write_text(seeded, encoding="utf-8")
+    if profile == "default":
+        mapped = ["--map", "builder=default", "--operator", "shop", "--operator", "ops"]
+    else:
+        mapped = _mapped_args()
+    args = _init_args(root, project, *mapped)
+    source = root / ".agents" / "builder" / "SOUL.md"
+
+    code = plugin.main(args)
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert f"{profile}: copy {source} to {destination}" not in out
+    assert f"builder -> {profile}: {destination} exists without the builder contract" in out
+    assert f"merge {source} into it" in out
+    assert destination.read_text(encoding="utf-8") == seeded
+
+    code = plugin.main([*args, "--apply"])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert destination.read_text(encoding="utf-8") == seeded
+
+    contract = source.read_text(encoding="utf-8")
+    destination.write_text(destination.read_text(encoding="utf-8") + "\n" + contract, encoding="utf-8")
+
+    code = plugin.main(args)
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert f"builder -> {profile}: {destination} already contains the builder contract; nothing to do" in out
+
+    code = plugin.main(["init", "--check", "--hermes-root", str(root)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    assert "ready: profile SOUL.md" in out
+    assert "result: ready" in out
+    merged = destination.read_text(encoding="utf-8")
+    assert merged.startswith(seeded)
+    assert scaffold.render_soul("builder") in merged
+
+
+def test_profile_soul_check_accepts_merged_contract_and_tracks_source_edits(tmp_path):
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / host_setup.CONFIG_FILENAME).write_text(
+        host_setup.render_config({"builder": ("shop",)}, ("default", "ops")),
+        encoding="utf-8",
+    )
+    source = root / ".agents" / "builder" / "SOUL.md"
+    source.parent.mkdir(parents=True)
+    contract = "custom contract line\n"
+    source.write_text(contract, encoding="utf-8")
+    destination = root / "profiles" / "shop" / "SOUL.md"
+    destination.parent.mkdir(parents=True)
+    destination.write_text("persona\n\n" + contract + "\ntrailer\n", encoding="utf-8")
+    host = _host(
+        config_path=root / host_setup.CONFIG_FILENAME,
+        config_exists=True,
+        profiles=("default", "ops", "shop"),
+    )
+    checks = {check.name: check for check in host_setup.check_items(host)}
+    assert checks["profile SOUL.md"].ready is True
+    assert "contain" in checks["profile SOUL.md"].reason
+
+    destination.write_text("persona\n\ndifferent contract\n", encoding="utf-8")
+    checks = {check.name: check for check in host_setup.check_items(host)}
+    assert checks["profile SOUL.md"].ready is False
+    assert str(source) in checks["profile SOUL.md"].reason
+    assert "differs from" in checks["profile SOUL.md"].reason
+
+
+def test_placement_flags_missing_source_when_mapped_role_is_not_scaffolded(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    code = plugin.main(
+        _init_args(
+            root,
+            project,
+            "--map",
+            "builder=shop",
+            "--map",
+            "reviewer=ops",
+            "--operator",
+            "default",
+        )
+    )
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    missing = root / ".agents" / "reviewer" / "SOUL.md"
+    assert f"copy {missing}" not in out
+    assert f"reviewer -> ops: contract source {missing} is missing" in out
+
+
+def test_readme_documents_why_windows_stays_gated():
+    text = (host_setup.PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
+    lowered = text.lower()
+    assert "windows" in lowered
+    assert "win32" in lowered
+    assert "gh #31" in lowered and "gh #34" in lowered
+    assert "temp" in lowered and "tmp" in lowered
+
+
+def test_next_step_lines_name_the_real_repository_and_match_the_readme():
+    lines = host_setup.next_step_lines()
+    assert lines == (
+        "hermes plugins install --no-enable snailsmial/hermes-interlock#worktree-gate",
+        "hermes plugins install --no-enable snailsmial/hermes-interlock#role-guard",
+        "hermes plugins enable worktree-gate",
+        "hermes gate keygen",
+        "hermes plugins enable role-guard",
+    )
+
+
+def test_read_config_mappings_accepts_custom_role_names():
+    mappings, operators = host_setup.read_config_mappings(
+        "roles:\n  tinkerer:\n    profiles: [shop]\n    mode: rw\noperator_profiles: [ops]\n"
+    )
+    assert mappings == {"tinkerer": ("shop",)}
+    assert operators == ("ops",)
+
+
+def test_cli_check_reports_impossible_yaml_date_as_not_ready(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_text(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\nx: 2026-13-45\n",
+        encoding="utf-8",
+    )
+    code = plugin.main(["init", "--check", "--hermes-root", str(root), "--project", str(project)])
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "not ready:" in out
+    assert "result: not ready" in out
+    assert "ValueError" not in err
+    assert "Traceback" not in out
+
+
+def test_cli_preview_reports_unreadable_utf16_config_without_traceback(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_bytes(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\n".encode("utf-16")
+    )
+    code = plugin.main(_init_args(root, project, *_mapped_args()))
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "cannot read existing" in out
+    assert "UnicodeDecodeError" not in err
+    assert "Traceback" not in out
+
+
+def test_cli_check_reports_utf16_config_not_ready_without_traceback(tmp_path, monkeypatch, capsys):
+    import kanban_ops_plugin as plugin
+
+    root = tmp_path / "hermes"
+    project = tmp_path / "project"
+    project.mkdir()
+    _fake_host(monkeypatch, root)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / host_setup.CONFIG_FILENAME
+    config.write_bytes(
+        "roles:\n  builder:\n    profiles: [shop]\n    mode: rw\noperator_profiles: []\n".encode("utf-16")
+    )
+    code = plugin.main(["init", "--check", "--hermes-root", str(root), "--project", str(project)])
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "not ready:" in out
+    assert "cannot read" in out
+    assert "result: not ready" in out
+    assert "UnicodeDecodeError" not in err
+    assert "Traceback" not in out

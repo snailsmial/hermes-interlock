@@ -110,6 +110,76 @@ def test_windows_shell_resolution_refuses_cmd_and_reports_missing(
     assert backend.resolve_shell({"PATH": str(on_path.parent)}) == str(on_path)
 
 
+def _executable_shell(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("directory", ("System32", "Sysnative", "WindowsApps"))
+def test_windows_shell_rejects_wsl_bash_from_system_directories(tmp_path: Path, directory: str) -> None:
+    backend = _platform.WindowsPlatform()
+    wsl_bash = _executable_shell(tmp_path / directory / "bash.exe")
+    with pytest.raises(ContractError) as exc:
+        backend.resolve_shell({"PATH": str(wsl_bash.parent)})
+    assert exc.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as configured:
+        backend.resolve_shell({"PATH": "", "HERMES_GATE_SHELL": str(wsl_bash)})
+    assert configured.value.code == "POSIX_SHELL_MISSING"
+
+
+def test_windows_shell_prefers_git_install_root_over_path_and_wsl(tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    git_bash = _executable_shell(tmp_path / "gitroot" / "Git" / "bin" / "bash.exe")
+    wsl_bash = _executable_shell(tmp_path / "Windows" / "System32" / "bash.exe")
+    path_sh = _executable_shell(tmp_path / "pathbin" / "sh.exe")
+    env = {
+        "ProgramFiles": str(tmp_path / "gitroot"),
+        "PATH": os.pathsep.join([str(wsl_bash.parent), str(path_sh.parent)]),
+    }
+    assert backend.resolve_shell(env) == str(git_bash)
+
+
+def test_windows_shell_path_search_ignores_relative_entries_and_the_current_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    backend = _platform.WindowsPlatform()
+    checkout = tmp_path / "checkout"
+    _executable_shell(checkout / "sh.exe")
+    _executable_shell(checkout / "bin" / "sh.exe")
+    monkeypatch.chdir(checkout)
+    for path_value in ("", ".", "bin"):
+        with pytest.raises(ContractError) as exc:
+            backend.resolve_shell({"PATH": path_value})
+        assert exc.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as configured:
+        backend.resolve_shell({"PATH": ".", "HERMES_GATE_SHELL": "sh.exe"})
+    assert configured.value.code == "POSIX_SHELL_MISSING"
+    with pytest.raises(ContractError) as relative:
+        backend.resolve_shell({"PATH": ".", "HERMES_GATE_SHELL": f".{os.sep}sh.exe"})
+    assert relative.value.code == "POSIX_SHELL_MISSING"
+
+
+def test_windows_shell_bare_configured_name_resolves_the_exe_extension(tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    bash = _executable_shell(tmp_path / "gitbin" / "bash.exe")
+    sh = _executable_shell(tmp_path / "shbin" / "sh.exe")
+    assert backend.resolve_shell({"PATH": str(bash.parent), "HERMES_GATE_SHELL": "bash"}) == str(bash)
+    assert backend.resolve_shell({"PATH": str(sh.parent), "HERMES_GATE_SHELL": "sh"}) == str(sh)
+
+
+def test_windows_shell_ignores_relative_git_install_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    backend = _platform.WindowsPlatform()
+    _executable_shell(tmp_path / "Git" / "bin" / "bash.exe")
+    _executable_shell(tmp_path / "gitroot" / "Git" / "bin" / "bash.exe")
+    monkeypatch.chdir(tmp_path)
+    for root in (".", "gitroot"):
+        with pytest.raises(ContractError) as exc:
+            backend.resolve_shell({"PATH": "", "ProgramFiles": root})
+        assert exc.value.code == "POSIX_SHELL_MISSING"
+
+
 def test_windows_supervision_drains_streams_and_kills_the_job_on_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

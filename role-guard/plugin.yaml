@@ -1,10 +1,10 @@
 name: role-guard
 label: Role Guard
-version: 0.3.0
+version: 0.4.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/role-guard
+homepage: https://github.com/snailsmial/hermes-interlock/tree/dev/role-guard
 author: snailb
 description: >
   Two-phase pre_tool_call contract and role boundary guard: always-enforced
@@ -21,6 +21,7 @@ provides_hooks:
 python_dependencies:
   - "PyYAML>=6.0,<7"
 optional_env:
+  - HERMES_PROFILE_NAME
   - HERMES_PROFILE
   - HERMES_KANBAN_WORKSPACE
 
@@ -141,7 +142,7 @@ config_schema:
     default:
       hermes-gate: ["verify", "collect", "review-run"]
       worktree_gate: ["verify", "collect", "review-run"]
-      hermes: ["gate"]
+      hermes: ["verify", "collect", "review-run"]
       verify-preset: ["*"]
       review-run: ["*"]
     description: "Legacy default for the built-in reviewer role (new configs use roles.<role>.allowed_runners)."

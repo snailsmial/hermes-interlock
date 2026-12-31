@@ -1,10 +1,10 @@
 name: worktree-gate
 label: Worktree & Verification Gate
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/worktree-gate
+homepage: https://github.com/snailsmial/hermes-interlock/tree/dev/worktree-gate
 author: snailb
 description: >
   Deterministic worktree preparation, flock-serialized preset verification,
@@ -30,35 +30,7 @@ python_dependencies:
   - "PyYAML>=6.0,<7"
 
 config_schema:
-  lock_timeout_seconds:
-    type: int
-    default: 600
-    description: "Max wait (seconds) for the host-wide verification lock."
-  cmd_timeout_seconds:
-    type: int
-    default: 900
-    description: "Default hard timeout (seconds) per preset execution."
-  allow_repo_overlay:
-    type: bool
-    default: false
-    description: "Opt in to `<base_ref>:.hermes/presets/<board>.json`, restricted to command/workdir/timeout_seconds."
-  evidence_key_file:
-    type: str
-    default: ""
-    description: "Path to a mode-0600, >=32 byte HMAC key outside repos and workspaces (see `hermes gate keygen`)."
-  state_dir:
-    type: str
-    default: ""
-    description: "Shared cross-profile directory for the verify lock and receipts (default <hermes_root>/worktree-gate; deliberately not profile-scoped)."
-  extra_safe_env:
-    type: list
-    default: []
-    description: "Additional non-secret env var names passed through to presets."
-  tty_approval_timeout_seconds:
-    type: int
-    default: 120
-    description: "Timeout for the human operator nonce on /dev/tty during approve-merge."
   enforce:
     type: bool
     default: false
-    description: "Shadow first: false logs the pre_verify decision it would have returned to <state_dir>/pre-verify-shadow.log; true lets one continue/block directive reach the worker."
+    description: "Shadow first: false logs the pre_verify decision it would have returned to <state_dir>/pre-verify-shadow.log; true lets one continue/block directive reach the worker. The other settings live only in <hermes_root>/worktree-gate.yaml and are intentionally not declared here."

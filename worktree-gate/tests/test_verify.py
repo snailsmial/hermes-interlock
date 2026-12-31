@@ -603,6 +603,18 @@ def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
     assert "RECEIPT_KEY_UNAVAILABLE" in capsys.readouterr().err
 
 
+def test_verify_writes_no_receipt_when_the_shell_cannot_start(monkeypatch, tmp_path, capsys):
+    _, state, _, _ = _setup_cli(monkeypatch, tmp_path)
+    broken = tmp_path / "broken.exe"
+    broken.write_text("", encoding="utf-8")
+    monkeypatch.setattr(type(_platform.current()), "resolve_shell", lambda self, env=None: str(broken))
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "POSIX_SHELL_MISSING" in captured.err
+    assert list((state / "receipts").glob("*.json")) == []
+
+
 def test_verify_rejects_removed_functional_only_flag(monkeypatch, tmp_path, capsys):
     _setup_cli(monkeypatch, tmp_path)
     with pytest.raises(SystemExit) as exc:
@@ -632,12 +644,14 @@ def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(mo
     assert rc == 7
     assert summary["exit_code"] == 7
     assert summary["timed_out"] is False
+    assert summary["attempts"] == 1
     assert summary["cleanup"] == ["cleanup_hooks[0] exited 9"]
     dumped = json.loads(Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8"))
     assert dumped == {"extra": "forwarded", "hidden": None}
     stored, signature = evidence.read_receipt(Path(summary["receipt"]))
     assert evidence.verify(evidence.validate_key(key_path), stored, signature)
     assert evidence.describe(stored)["exit_code"] == 7
+    assert stored["result"]["attempts"] == 1
 
 
 def test_verify_refuses_to_sign_when_the_tree_changes_during_the_run(monkeypatch, tmp_path, capsys):
@@ -646,6 +660,96 @@ def test_verify_refuses_to_sign_when_the_tree_changes_during_the_run(monkeypatch
     assert code == 2
     assert "WORKTREE_DRIFT" in capsys.readouterr().err
     assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_verify_refuses_untracked_file_hidden_by_config(monkeypatch, tmp_path, capsys):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    subprocess.run(["git", "-C", str(repo), "config", "status.showUntrackedFiles", "no"], check=True)
+    (repo / "hidden.txt").write_text("not committed\n", encoding="utf-8")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_hidden"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "hidden.txt").is_file()
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_verify_refuses_edit_hidden_by_index_flags(monkeypatch, tmp_path, capsys, flag):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-index", flag, "main.txt"], check=True)
+    (repo / "main.txt").write_text("edited\n", encoding="utf-8")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_flagged"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "main.txt").read_text(encoding="utf-8") == "edited\n"
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_verify_refuses_root_file_hidden_from_a_subdirectory_repo(monkeypatch, tmp_path, capsys, flag):
+    _home, state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    sub = repo / "sub"
+    sub.mkdir()
+    subprocess.run(["git", "-C", str(repo), "update-index", flag, "main.txt"], check=True)
+    (repo / "main.txt").write_text("edited\n", encoding="utf-8")
+
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t_subflagged", "--repo", str(sub)])
+    assert rc == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+    assert (repo / "main.txt").read_text(encoding="utf-8") == "edited\n"
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_verify_refuses_when_manifest_changes_during_run(monkeypatch, tmp_path, capsys):
+    manifest_file = tmp_path / "hermes" / "kanban" / "boards" / "alpha" / "orchestration.json"
+    command = _python_command(
+        f"import pathlib; p=pathlib.Path({manifest_file.as_posix()!r}); p.write_bytes(p.read_bytes()+bytes([10]))"
+    )
+    _home, state, _repo, _key = _setup_cli(monkeypatch, tmp_path, command=command, preset="slow")
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_manifest"]) == 2
+    assert "MANIFEST_DRIFT" in capsys.readouterr().err
+    assert manifest_file.read_bytes().endswith(b"\n")
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_verify_ignores_repository_selecting_git_env(monkeypatch, tmp_path, capsys):
+    _home, _state, repo, _key = _setup_cli(monkeypatch, tmp_path)
+    other = tmp_path / "other"
+    _git_repo(other)
+    (other / "other.txt").write_text("another repository\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(other), "add", "other.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(other),
+            "-c",
+            "user.name=gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "other",
+        ],
+        check=True,
+    )
+    other_head = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    repo_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert other_head != repo_head
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+
+    assert cli.main(["verify", "slow", "--board", "alpha", "--task", "t_env"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    stored, _signature = evidence.read_receipt(Path(summary["receipt"]))
+    assert evidence.describe(stored)["commit"] == repo_head
+    assert evidence.describe(stored)["commit"] != other_head
 
 
 def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
@@ -663,3 +767,142 @@ def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
     )
     command = preverify._verify_command(ctx, "unit")
     assert shlex.quote(str(repo)) in command
+
+
+def test_overlay_workdir_symlink_outside_repository_is_refused(tmp_path):
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    try:
+        (repo / "link").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create directory symlink on this host: {exc}")
+    with pytest.raises(ContractError) as exc:
+        verify.run_preset(
+            _preset(workdir="link"),
+            board="alpha",
+            task="t1",
+            repo_root=repo,
+            state_dir=tmp_path / "state",
+            grace_seconds=0.2,
+        )
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_max_attempts_retries_until_success(tmp_path):
+    counter = tmp_path / "attempts"
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); "
+        "sys.exit(0 if n >= 3 else 1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(counter))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.exit_code == 0
+    assert counter.read_text() == "3"
+
+
+def test_max_attempts_stops_after_the_declared_limit(tmp_path):
+    counter = tmp_path / "attempts"
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); sys.exit(1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(counter))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.exit_code == 1
+    assert counter.read_text() == "3"
+
+
+def test_max_attempts_preserves_every_attempt_log_and_records_the_count(tmp_path):
+    code = (
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
+        "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); "
+        "print(f'attempt {n}'); sys.exit(1)"
+    )
+    command = " ".join([_python_command(code), shlex.quote(str(tmp_path / "attempts"))])
+    result = verify.run_preset(
+        _preset(command=command, max_attempts=3),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=tmp_path / "state",
+        grace_seconds=0.2,
+    )
+    assert result.attempts == 3
+    for index in (1, 2, 3):
+        suffix = "" if index == 1 else f".{index}"
+        assert (result.evidence_dir / f"stdout{suffix}.log").read_text(encoding="utf-8").strip() == f"attempt {index}"
+        assert (result.evidence_dir / f"stderr{suffix}.log").is_file()
+    assert result.output_paths[0].read_text(encoding="utf-8").strip() == "attempt 3"
+
+
+def test_a_symlink_loop_workdir_fails_without_a_runtime_error(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    loop = repo / "loop"
+    os.symlink(loop, loop)
+    original_resolve = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self == loop:
+            raise RuntimeError(f"Symlink loop from {self!r}")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(ContractError) as exc:
+        verify.run_preset(
+            _preset(command="true", workdir="loop"),
+            board="alpha",
+            task="t1",
+            repo_root=repo,
+            state_dir=tmp_path / "state",
+            grace_seconds=0.2,
+        )
+    assert exc.value.code == "WORKTREE_MISSING"
+
+
+def test_background_child_with_redirected_output_does_not_survive_verify(tmp_path):
+    state = tmp_path / "state"
+    pidfile = tmp_path / "background.pid"
+    background = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "pathlib.Path(sys.argv[1]).write_text(str(p.pid))"
+    )
+    command = " ".join([_python_command(background), shlex.quote(str(pidfile))])
+    pid = None
+    try:
+        result = verify.run_preset(
+            _preset(command=command),
+            board="alpha",
+            task="t1",
+            repo_root=tmp_path,
+            state_dir=state,
+            grace_seconds=0.2,
+        )
+        assert result.exit_code == 0
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        assert _pids_gone(pid, timeout=3.0), "a background child in the preset's process group survived"
+    finally:
+        if pid is not None and _platform.process_alive(pid):
+            try:
+                os.kill(pid, _hard_kill_signal())
+            except OSError:
+                pass

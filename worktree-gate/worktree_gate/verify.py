@@ -18,18 +18,25 @@ adds ``PWD``, ``SHLVL`` and ``_`` (the macOS loader adds
 
 Timeout: on POSIX the preset runs with ``start_new_session=True`` so it is a
 process group leader; the whole group gets ``SIGTERM``, then ``SIGKILL`` after
-``grace_seconds``. On Windows the child is placed in a Job Object with
-``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` and closing the job kills the tree.
-The direct child is always reaped, and pipes are drained until closed, so no
-zombie or orphan survives - including children of ``cleanup_hooks``, which are
-supervised the same way.
+``grace_seconds``. Once the leader exits, ``SIGKILL`` is always sent to its
+process group even if the pipes are already closed, so a background child that
+stayed in the group cannot survive a successful run. A child that calls
+``setsid()`` leaves the group and cannot be killed; its pipes get one bounded
+``grace_seconds`` drain window so it cannot wedge the lock. On Windows the
+child is created with ``CREATE_SUSPENDED``, assigned to a Job Object with
+``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``, and only then resumed, so it runs no
+code outside the job; closing the job kills the tree. The direct child is
+always reaped, and pipes are drained until closed or bounded by the grace
+window. Children of ``cleanup_hooks`` are supervised the same way.
 
 Output: stdout and stderr are drained concurrently (``selectors`` on POSIX,
-reader threads on Windows), written to ``stdout.log`` / ``stderr.log`` inside
-the run's evidence directory, and truncated at ``max_capture_bytes`` per stream
-(the rest is still read and dropped, so a chatty preset cannot deadlock on a
-full pipe). Both paths are returned in :attr:`Result.output_paths` so a receipt
-can point at them.
+reader threads on Windows), written inside the run's evidence directory and
+truncated at ``max_capture_bytes`` per stream (the rest is still read and
+dropped, so a chatty preset cannot deadlock on a full pipe). The first attempt
+writes ``stdout.log`` / ``stderr.log``; each retry writes its own
+``stdout.<n>.log`` / ``stderr.<n>.log`` so no attempt overwrites another, and
+:attr:`Result.output_paths` points at the final attempt's logs with
+:attr:`Result.attempts` recording how many ran.
 """
 
 from __future__ import annotations
@@ -81,6 +88,7 @@ class Result:
     output_paths: tuple[Path, Path]
     evidence_dir: Path
     cleanup: tuple[str, ...] = ()
+    attempts: int = 1
 
 
 def host_lock_path(state_dir: Path | str) -> Path:
@@ -223,7 +231,19 @@ def _run(
     max_capture_bytes: int,
     default_timeout_seconds: float,
 ) -> Result:
-    cwd = repo_root / preset.workdir if preset.workdir else repo_root
+    try:
+        repo = repo_root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ContractError("WORKTREE_MISSING", str(repo_root)) from exc
+    candidate = repo / preset.workdir if preset.workdir else repo
+    try:
+        cwd = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ContractError("WORKTREE_MISSING", str(candidate)) from exc
+    if not cwd.is_relative_to(repo):
+        raise ContractError(
+            "MANIFEST_INVALID", f"preset {preset.name!r} workdir escapes repository: {preset.workdir!r}"
+        )
     if not cwd.is_dir():
         raise ContractError("WORKTREE_MISSING", str(cwd))
     started = time.time()
@@ -231,16 +251,24 @@ def _run(
     out_path, err_path = run_dir / "stdout.log", run_dir / "stderr.log"
     child_env = _child_env(preset, run_dir, env=env, extra_safe_env=extra_safe_env, profile=profile)
 
-    exit_code, timed_out = _supervise(
-        preset.command,
-        cwd=cwd,
-        env=child_env,
-        out_path=out_path,
-        err_path=err_path,
-        timeout=preset.timeout_seconds or default_timeout_seconds or None,
-        grace_seconds=grace_seconds,
-        max_capture_bytes=max_capture_bytes,
-    )
+    attempts = max(1, preset.max_attempts)
+    attempts_run = 0
+    for index in range(1, attempts + 1):
+        attempts_run = index
+        suffix = "" if index == 1 else f".{index}"
+        out_path, err_path = run_dir / f"stdout{suffix}.log", run_dir / f"stderr{suffix}.log"
+        exit_code, timed_out = _supervise(
+            preset.command,
+            cwd=cwd,
+            env=child_env,
+            out_path=out_path,
+            err_path=err_path,
+            timeout=preset.timeout_seconds or default_timeout_seconds or None,
+            grace_seconds=grace_seconds,
+            max_capture_bytes=max_capture_bytes,
+        )
+        if exit_code == 0 and not timed_out:
+            break
 
     cleanup: list[str] = []
     for index, hook in enumerate(preset.cleanup_hooks):
@@ -267,4 +295,5 @@ def _run(
         output_paths=(out_path, err_path),
         evidence_dir=run_dir,
         cleanup=tuple(cleanup),
+        attempts=attempts_run,
     )

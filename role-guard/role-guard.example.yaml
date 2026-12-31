@@ -27,7 +27,7 @@ roles:
     allowed_runners:
       hermes-gate: ["verify", "collect", "review-run"]
       worktree_gate: ["verify", "collect", "review-run"]
-      hermes: ["gate"]
+      hermes: ["verify", "collect", "review-run"]
 
 # Only the always_enforced contract rules apply to these profiles.
 operator_profiles: ["default"]

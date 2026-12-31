@@ -47,20 +47,21 @@ untouched on disk, because migration is an explicit command.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .errors import ContractError
+from .git_output import decode_output, run_git
 
 PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 BOARD_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
-RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+\Z")
+RELATIVE_PATH = re.compile(r"^(?![A-Za-z]:)(?![\\/])(?!(?:.*[\\/])?\.\.(?:[\\/]|$)).+\Z")
 SUPPORTED_VERSIONS = (1, 2)
 
 # Host-only keys: an overlay that can set these could escalate privileges
@@ -120,10 +121,11 @@ class Preset:
 
 @dataclass(frozen=True)
 class Overlay:
-    """A repo overlay body plus the git spec it was read from."""
+    """A repo overlay body plus the git spec and exact blob bytes it was read from."""
 
     data: Mapping[str, Any]
     source: str = "overlay"
+    raw: bytes | None = None
 
 
 @dataclass
@@ -138,6 +140,7 @@ class Manifest:
     branch_prefix: str = "wt/"
     integrate: Mapping[str, Any] = field(default_factory=dict)
     overlay_used: bool = False
+    digest: str = ""
 
     @property
     def main(self) -> dict[str, str]:
@@ -188,6 +191,32 @@ def _unknown_keys(mapping: Mapping[str, Any], allowed: frozenset[str], where: st
     raise ContractError("MANIFEST_UNKNOWN_KEY", f"{named} in {where}")
 
 
+def _relative_path_ok(value: Any) -> bool:
+    """A path relative to the repository on every OS: no drive, root or ``..``."""
+    if not isinstance(value, str) or not RELATIVE_PATH.match(value):
+        return False
+    for path_type in (PurePosixPath, PureWindowsPath):
+        path = path_type(value)
+        if path.drive or path.root or path.anchor or ".." in path.parts:
+            return False
+    return True
+
+
+def effective_required(presets: Mapping[str, Preset], required: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Resolve the presets a run requires, applying ``skip_names`` until stable."""
+    selected = set(presets if required is None else required)
+    unknown = sorted(name for name in selected if name not in presets)
+    _require(not unknown, "PRESET_UNKNOWN", ", ".join(unknown))
+    while True:
+        skipped = {name for preset_name in selected for name in presets[preset_name].skip_names}
+        remaining = selected - skipped
+        if remaining == selected:
+            break
+        selected = remaining
+    _require(bool(selected), "MANIFEST_INVALID", "skip_names removes every required preset")
+    return tuple(sorted(selected))
+
+
 def preset_identity(name: str, task_id: str) -> str:
     """``<preset>:<task id>`` — the key a preset run is logged, locked and receipted under."""
     _require(isinstance(name, str) and bool(PRESET_NAME.match(name)), "MANIFEST_INVALID", f"preset name {name!r}")
@@ -214,7 +243,7 @@ def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
         _require(isinstance(workdir, str), "MANIFEST_INVALID", f"preset {name!r} workdir")
         if workdir != "":
             _require(
-                bool(RELATIVE_PATH.match(workdir)),
+                _relative_path_ok(workdir),
                 "MANIFEST_INVALID",
                 f"preset {name!r} workdir must be relative without '..'",
             )
@@ -286,23 +315,73 @@ def _preset_dict(preset: Preset) -> dict[str, Any]:
     }
 
 
+def _check_skip_cycles(presets: Mapping[str, Preset]) -> None:
+    visiting: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(name: str) -> None:
+        state = visiting.get(name, 0)
+        if state == 2:
+            return
+        if state == 1:
+            cycle = [*stack[stack.index(name) :], name]
+            raise ContractError("MANIFEST_INVALID", f"skip_names cycle: {' -> '.join(cycle)}")
+        visiting[name] = 1
+        stack.append(name)
+        for target in presets[name].skip_names:
+            visit(target)
+        stack.pop()
+        visiting[name] = 2
+
+    for name in sorted(presets):
+        visit(name)
+
+
 def _derive(presets: Mapping[str, Preset]) -> None:
     for name, preset in sorted(presets.items()):
         _require(name not in preset.skip_names, "MANIFEST_INVALID", f"preset {name!r} skips itself")
         unknown = [item for item in preset.skip_names if item not in presets]
         _require(not unknown, "PRESET_UNKNOWN", f"preset {name!r} skips undeclared {unknown}")
+    _check_skip_cycles(presets)
 
 
-def load_json(path: Path) -> dict[str, Any]:
+def _read_json_bytes(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = path.read_bytes()
     except FileNotFoundError as exc:
         raise ContractError("MANIFEST_MISSING", str(path)) from exc
+    except OSError as exc:
+        raise ContractError("MANIFEST_INVALID", f"{path}: {exc}") from exc
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
     except ValueError as exc:
         raise ContractError("MANIFEST_INVALID", f"{path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ContractError("MANIFEST_INVALID", f"{path}: top level is not an object")
-    return data
+    return data, raw_bytes
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    return _read_json_bytes(Path(path))[0]
+
+
+def manifest_digest(host_bytes: bytes, overlay_bytes: bytes | None = None) -> str:
+    """SHA-256 of the exact host manifest bytes, plus the overlay blob when one was merged."""
+    if overlay_bytes is None:
+        return "sha256:" + hashlib.sha256(host_bytes).hexdigest()
+    digest = hashlib.sha256()
+    digest.update(b"hermes-gate-manifest-v2\0")
+    digest.update(len(host_bytes).to_bytes(8, "big"))
+    digest.update(host_bytes)
+    digest.update(len(overlay_bytes).to_bytes(8, "big"))
+    digest.update(overlay_bytes)
+    return "sha256:" + digest.hexdigest()
+
+
+def _overlay_bytes(overlay: Overlay) -> bytes:
+    if overlay.raw is not None:
+        return bytes(overlay.raw)
+    return json.dumps(overlay.data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def schema_path(kind: str) -> Path:
@@ -317,27 +396,48 @@ def load_schema(kind: str) -> dict[str, Any]:
 
 
 def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
-    """Read ``<base_ref>:.hermes/presets/<board>.json`` from git, if it exists."""
+    """Read ``<base_ref>:.hermes/presets/<board>.json`` from git, if the path exists at that commit.
+
+    Only an absent path at a resolvable base ref means "no overlay"; an
+    unresolvable ref or unreadable blob fails closed.
+    """
+    resolved = run_git(["-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"])
+    if resolved.returncode != 0:
+        detail = resolved.stderr.decode("utf-8", errors="replace").strip()
+        raise ContractError(
+            "REF_UNRESOLVED",
+            f"{repo_root}: base_ref {base_ref!r} does not resolve to a commit" + (f" ({detail})" if detail else ""),
+        )
+    commit = decode_output(resolved, code="REF_UNRESOLVED").stdout.strip()
+    _require(bool(commit), "REF_UNRESOLVED", f"{repo_root}: base_ref {base_ref!r} did not resolve")
     spec = f"{base_ref}:.hermes/presets/{board}.json"
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "show", spec],
-        capture_output=True,
-        check=False,
+    relative = f".hermes/presets/{board}.json"
+    listing = decode_output(
+        run_git(["-C", str(repo_root), "ls-tree", "--full-tree", "--name-only", commit, "--", relative]),
+        code="MANIFEST_INVALID",
     )
-    if proc.returncode != 0:
+    if listing.returncode != 0:
+        detail = listing.stderr.strip() or f"exit {listing.returncode}"
+        raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {detail}")
+    if not listing.stdout.strip():
         return None
+    blob = run_git(["-C", str(repo_root), "cat-file", "blob", f"{commit}:{relative}"])
+    if blob.returncode != 0:
+        detail = blob.stderr.decode("utf-8", errors="replace").strip() or f"exit {blob.returncode}"
+        raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {detail}")
+    raw_bytes = blob.stdout
     try:
-        data = json.loads(proc.stdout.decode("utf-8"))
+        data = json.loads(raw_bytes.decode("utf-8"))
     except ValueError as exc:
         raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {exc}") from exc
     _require(isinstance(data, Mapping), "MANIFEST_INVALID", f"overlay {spec}: not an object")
-    return Overlay(data=data, source=spec)
+    return Overlay(data=data, source=spec, raw=raw_bytes)
 
 
 def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | None = None) -> Manifest:
     """Validate a host manifest, merge an overlay, derive defaults; never writes."""
     manifest_path = Path(path)
-    raw = load_json(manifest_path)
+    raw, host_bytes = _read_json_bytes(manifest_path)
     _unknown_keys(raw, HOST_KEYS, str(manifest_path))
     for key in REQUIRED:
         _require(key in raw, "MANIFEST_INVALID", f"missing {key}")
@@ -359,6 +459,7 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
         presets[name] = _build_preset(name, body, source="host")
 
     overlay_used = False
+    overlay_bytes: bytes | None = None
     if overlay is not None:
         spec = overlay if isinstance(overlay, Overlay) else Overlay(data=overlay)
         _require(isinstance(spec.data, Mapping), "MANIFEST_INVALID", f"overlay {spec.source}: not an object")
@@ -375,13 +476,14 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
             )
             presets[name] = _build_preset(name, body, source="overlay")
             overlay_used = True
+        overlay_bytes = _overlay_bytes(spec)
 
     _require(len(presets) >= 1, "MANIFEST_INVALID", "no presets after merge")
     _derive(presets)
 
     worktree_dir = raw["worktree_dir"] if "worktree_dir" in raw else ".worktrees"
     _require(
-        isinstance(worktree_dir, str) and bool(RELATIVE_PATH.match(worktree_dir)),
+        _relative_path_ok(worktree_dir),
         "MANIFEST_INVALID",
         "worktree_dir",
     )
@@ -410,4 +512,5 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
         branch_prefix=branch_prefix,
         integrate=dict(integrate),
         overlay_used=overlay_used,
+        digest=manifest_digest(host_bytes, overlay_bytes),
     )

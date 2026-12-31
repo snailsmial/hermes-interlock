@@ -30,6 +30,15 @@ CREATE TABLE tasks (
 )
 """
 
+TASK_RUNS_DDL = """
+CREATE TABLE task_runs (
+    id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    started_at,
+    last_heartbeat_at
+)
+"""
+
 TASK_COLUMNS = (
     "id",
     "title",
@@ -84,6 +93,7 @@ def make_board(tmp_path):
         path = tmp_path / name
         conn = sqlite3.connect(path)
         conn.execute(TASKS_DDL)
+        conn.execute(TASK_RUNS_DDL)
         for task in tasks:
             insert_task(conn, **task)
         conn.commit()

@@ -8,7 +8,6 @@ of the shell, process-tree and key-permission rules chosen for ``worktree-gate``
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import threading
@@ -25,7 +24,46 @@ CHUNK_BYTES = 64 * 1024
 LOCK_POLL_SECONDS = 0.05
 SHELL_ENV = "HERMES_GATE_SHELL"
 
+#: Byte offset of the Windows mandatory lock; owner text stays at offset 0.
+_WINDOWS_LOCK_OFFSET = 1 << 16
+_WINDOWS_OWNER_SLOT = 512
+
 _WINDOWS_SHELL_REJECT = frozenset({"cmd", "cmd.exe", "command.com", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_WINDOWS_WSL_DIRECTORIES = frozenset({"system32", "sysnative", "windowsapps"})
+_WINDOWS_GIT_SHELLS = (
+    ("Git", "bin", "bash.exe"),
+    ("Git", "usr", "bin", "sh.exe"),
+    ("Programs", "Git", "bin", "bash.exe"),
+)
+
+
+def _windows_shell_allowed(candidate: Path) -> bool:
+    name = candidate.name.lower()
+    if name in _WINDOWS_SHELL_REJECT:
+        return False
+    # security: System32/Sysnative/WindowsApps bash.exe launches WSL, not a POSIX shell for the host
+    return not (name == "bash.exe" and candidate.parent.name.lower() in _WINDOWS_WSL_DIRECTORIES)
+
+
+def _windows_bare_shell_name(configured: str) -> bool:
+    return not any(separator in configured for separator in ("/", "\\"))
+
+
+def _windows_path_candidates(name: str, path_value: str) -> list[Path]:
+    names = [name]
+    # platform: native Windows resolves bare names through PATHEXT; only .exe is a POSIX shell
+    if not name.lower().endswith(".exe"):
+        names.append(f"{name}.exe")
+    candidates: list[Path] = []
+    for raw in path_value.split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry or not Path(entry).is_absolute():
+            continue
+        for candidate_name in names:
+            candidate = Path(entry) / candidate_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                candidates.append(candidate)
+    return candidates
 
 
 class PosixPlatform:
@@ -43,6 +81,31 @@ class PosixPlatform:
             return stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
         except OSError:
             return False
+
+    def lock_exclusive(self, fd: int, *, timeout: float, path: Path) -> None:
+        """Block until an exclusive lock on ``fd`` is held, or fail with LOCK_TIMEOUT."""
+        import fcntl
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ContractError("LOCK_TIMEOUT", f"timed out waiting for lock {path}") from None
+                time.sleep(LOCK_POLL_SECONDS)
+
+    def write_lock_owner(self, fd: int, text: str) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode("utf-8")[:1024])
+        os.fsync(fd)
+
+    def unlock(self, fd: int) -> None:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
     def supervise(
         self,
@@ -338,34 +401,36 @@ class WindowsPlatform:
 
     def resolve_shell(self, env: Mapping[str, str] | None = None) -> str:
         source = os.environ if env is None else env
+        path = source.get("PATH", "")
         configured = (source.get(SHELL_ENV) or "").strip()
         if configured:
-            candidate = Path(configured).expanduser()
-            if not candidate.is_file():
-                found = shutil.which(configured, path=source.get("PATH", ""))
-                candidate = Path(found) if found else candidate
-            if not candidate.is_file():
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
-            if candidate.name.lower() in _WINDOWS_SHELL_REJECT:
-                raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
-            return str(candidate)
-        path = source.get("PATH", "")
-        for name in ("sh.exe", "bash.exe"):
-            found = shutil.which(name, path=path)
-            if found and Path(found).name.lower() not in _WINDOWS_SHELL_REJECT:
-                return found
+            if not _windows_bare_shell_name(configured):
+                candidate = Path(configured).expanduser()
+                if not candidate.is_absolute() or not candidate.is_file():
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not an executable file")
+                if not _windows_shell_allowed(candidate):
+                    raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} is not a POSIX shell")
+                return str(candidate)
+            candidates = _windows_path_candidates(configured, path)
+            for candidate in candidates:
+                if _windows_shell_allowed(candidate):
+                    return str(candidate)
+            detail = "is not a POSIX shell" if candidates else "is not an executable file"
+            raise ContractError("POSIX_SHELL_MISSING", f"{SHELL_ENV}={configured!r} {detail}")
         roots = [source.get(name) for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA")]
         for root in roots:
             if not root:
                 continue
-            base = Path(root)
-            for relative in (
-                ("Git", "bin", "bash.exe"),
-                ("Git", "usr", "bin", "sh.exe"),
-                ("Programs", "Git", "bin", "bash.exe"),
-            ):
+            base = Path(str(root).strip().strip('"'))
+            if not base.is_absolute():
+                continue
+            for relative in _WINDOWS_GIT_SHELLS:
                 candidate = base.joinpath(*relative)
-                if candidate.is_file():
+                if candidate.is_file() and _windows_shell_allowed(candidate):
+                    return str(candidate)
+        for name in ("sh.exe", "bash.exe"):
+            for candidate in _windows_path_candidates(name, path):
+                if _windows_shell_allowed(candidate):
                     return str(candidate)
         raise ContractError(
             "POSIX_SHELL_MISSING",
@@ -377,6 +442,35 @@ class WindowsPlatform:
             return bool(_windows_acl_is_private(path))
         except Exception:  # noqa: BLE001 - unverifiable ACL must fail closed
             return False
+
+    def lock_exclusive(self, fd: int, *, timeout: float, path: Path) -> None:
+        """Block until an exclusive byte-range lock is held, or fail with LOCK_TIMEOUT."""
+        import msvcrt
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            os.lseek(fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ContractError("LOCK_TIMEOUT", f"timed out waiting for lock {path}") from None
+                time.sleep(LOCK_POLL_SECONDS)
+
+    def write_lock_owner(self, fd: int, text: str) -> None:
+        data = text.encode("utf-8")[:_WINDOWS_OWNER_SLOT]
+        data = data.ljust(_WINDOWS_OWNER_SLOT, b" ")
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def unlock(self, fd: int) -> None:
+        import msvcrt
+
+        os.lseek(fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
     def supervise(
         self,
@@ -628,6 +722,18 @@ def key_permissions_ok(path: Path) -> bool:
 
 def key_permission_detail() -> str:
     return getattr(current(), "key_permission_detail", "key must be private to the current user")
+
+
+def lock_exclusive(fd: int, *, timeout: float, path: Path) -> None:
+    return current().lock_exclusive(fd, timeout=timeout, path=path)
+
+
+def write_lock_owner(fd: int, text: str) -> None:
+    return current().write_lock_owner(fd, text)
+
+
+def unlock(fd: int) -> None:
+    return current().unlock(fd)
 
 
 def supervise(

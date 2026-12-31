@@ -9,6 +9,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "MANIFEST_INVALID": "orchestration.json failed schema validation.",
     "MANIFEST_UNSUPPORTED_VERSION": "schema_version is not supported by this build.",
     "MANIFEST_UNKNOWN_KEY": "The manifest or overlay contains a key this build does not understand.",
+    "MANIFEST_DRIFT": "orchestration.json or its overlay changed while the preset ran; nothing signed.",
     "MANIFEST_WRITE_FAILED": "Could not stage or replace orchestration.json atomically.",
     "PRESET_UNKNOWN": "Preset name is not declared by the board manifest.",
     "PRESET_CONFLICT": "Preset name exists in both the host manifest and the repo overlay.",
@@ -44,7 +45,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
         "No POSIX shell is available to run presets; install Git for Windows or configure HERMES_GATE_SHELL."
     ),
     "PLATFORM_UNSUPPORTED": "This host platform cannot provide the isolation the command requires.",
-    "CONFIG_INVALID": "role-guard.yaml is missing, unreadable or malformed.",
+    "CONFIG_INVALID": "A configuration file is missing, unreadable or malformed.",
     "UNMAPPED_PROFILE": "Profile is not mapped to a role in role-guard.yaml.",
     "ALLOWLIST_OPERATOR_ONLY": "A role allowlist grants an operator-only subcommand.",
     "USAGE": "The command could not be dispatched.",
